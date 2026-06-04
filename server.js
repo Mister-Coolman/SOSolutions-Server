@@ -90,6 +90,7 @@ function getOrCreateSession(sessionId) {
       introPlayed: false,
       ttsQueue: [],
       announcementPlaying: false,
+      currentlyPlayingItem: null,
     };
   }
   sessions[sessionId].lastActivityAt = Date.now();
@@ -568,6 +569,7 @@ async function drainTtsQueue(session) {
 
   const item = session.ttsQueue.shift();
   session.announcementPlaying = true;
+  session.currentlyPlayingItem = item;
 
   notifyApp(session, {
     type: 'speaking',
@@ -578,17 +580,17 @@ async function drainTtsQueue(session) {
     ts: nowIso(),
   });
 
-  // Fallback: if the 'announcement' conference event never arrives (Twilio doesn't
-  // guarantee it in all configurations), unblock the queue after a generous timeout.
-  // Estimate: ~60 words/min ElevenLabs speech + 1.5s pause + 5s buffer = ~90s max.
-  // Use item text length to scale: ~150ms per word, minimum 20s.
+  // Fallback: if the 'announcement-end' event never arrives, unblock anyway.
   const wordCount = (item.text || '').split(/\s+/).length;
   const fallbackMs = Math.max(45000, wordCount * 150 + 7000);
   const fallbackTimer = setTimeout(() => {
-    if (session.announcementPlaying) {
-      console.warn(`[TTS] Session ${session.sessionId}: 'announcement' event never arrived after ${fallbackMs}ms — unblocking queue`);
+    if (session.announcementPlaying && session.currentlyPlayingItem === item) {
+      console.warn(`[TTS] Session ${session.sessionId}: 'announcement-end' event never arrived after ${fallbackMs}ms — unblocking queue`);
       session.announcementPlaying = false;
-      if (session.ttsQueue.length > 0) {
+      session.currentlyPlayingItem = null;
+      if (item.endCallAfter) {
+        notifyApp(session, { type: 'call-ending', sessionId: session.sessionId, ts: nowIso(), reason: 'fallback-timeout' });
+      } else if (session.ttsQueue.length > 0) {
         drainTtsQueue(session).catch(e => console.error('drainTtsQueue fallback retry:', e.message));
       } else {
         notifyApp(session, { type: 'speaking', state: 'stop', sessionId: session.sessionId, ts: nowIso() });
@@ -627,9 +629,6 @@ async function playIntroMessage(session) {
   const parts = [
     'This call is from a hearing-impaired person using the SOSolutions app.',
   ];
-  if (session.callerNumber) {
-    parts.push(`Their callback number is ${session.callerNumber}.`);
-  }
   if (session.callerLocation) {
     parts.push(`They are located at ${session.callerLocation}.`);
   }
@@ -710,11 +709,18 @@ app.post('/conference-events', (req, res) => {
       );
     }
 
-    // Twilio fires 'announcement-end' when audio finishes playing — advance queue or clear indicator
+    // Twilio fires 'announcement-end' when audio finishes playing — advance queue,
+    // signal end-of-call if this was the goodbye message, or clear the indicator.
     if (StatusCallbackEvent === 'announcement-end') {
       console.log(`[TTS] 'announcement-end' event received for session ${sessionId} — unblocking queue (depth: ${session.ttsQueue.length})`);
+      const finished = session.currentlyPlayingItem;
+      session.currentlyPlayingItem = null;
       session.announcementPlaying = false;
-      if (session.ttsQueue.length > 0) {
+
+      if (finished?.endCallAfter) {
+        console.log(`[TTS] Goodbye message finished for session ${sessionId} — notifying app to disconnect`);
+        notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso() });
+      } else if (session.ttsQueue.length > 0) {
         drainTtsQueue(session).catch(err =>
           console.error('drainTtsQueue (announcement) error:', err.message)
         );
@@ -886,6 +892,82 @@ app.post('/speak', async (req, res) => {
       error: err.message,
       ts: nowIso(),
     });
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Graceful end-of-call: speak a goodbye message with callback number to the
+// dispatcher, then signal the iOS app to disconnect once it has finished.
+app.post('/end-call', async (req, res) => {
+  const { sessionId } = req.body;
+  if (!sessionId) {
+    return res.status(400).json({ error: 'sessionId required' });
+  }
+
+  const session = sessions[sessionId];
+  if (!session) {
+    return res.status(404).json({ error: 'Session not found' });
+  }
+
+  // No conference yet (callee never answered, or already torn down) — skip the
+  // TTS and tell the app to hang up immediately.
+  if (!session.conferenceSid || !session.calleeCallSid) {
+    notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso(), reason: 'no-conference' });
+    return res.json({ ok: true, skipped: 'no-conference' });
+  }
+
+  // Drop any pending TTS items — the user is leaving, only the goodbye matters.
+  if (session.ttsQueue.length > 0) {
+    console.log(`[end-call] Dropping ${session.ttsQueue.length} queued TTS items for session ${sessionId}`);
+    session.ttsQueue = [];
+  }
+
+  let text = 'The caller is ending the call.';
+  if (session.callerNumber) {
+    text += ` You can reach them back at ${session.callerNumber}.`;
+  }
+
+  try {
+    const elevenRes = await fetch(
+      'https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb',
+      {
+        method: 'POST',
+        headers: {
+          'xi-api-key': ELEVENLABS_API_KEY,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg',
+        },
+        body: JSON.stringify({ text, model_id: 'eleven_multilingual_v2' }),
+      }
+    );
+
+    if (!elevenRes.ok) {
+      throw new Error(`ElevenLabs error ${elevenRes.status}: ${await elevenRes.text()}`);
+    }
+
+    const audioBuffer = Buffer.from(await elevenRes.arrayBuffer());
+    if (!audioBuffer.length) throw new Error('ElevenLabs returned empty audio');
+
+    const fileName = `${crypto.randomUUID()}.mp3`;
+    const filePath = path.join(ttsDir, fileName);
+    fs.writeFileSync(filePath, audioBuffer);
+    scheduleTtsFileDelete(filePath);
+
+    const announceUrl = `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`;
+
+    await enqueueTts(session, {
+      announceUrl,
+      targetCallSids: [session.calleeCallSid],
+      text,
+      target: 'callee',
+      endCallAfter: true,
+    });
+
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('end-call error:', err.message);
+    // If TTS fails, still let the app hang up so the user isn't stuck.
+    notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso(), reason: 'tts-failed' });
     res.status(500).json({ error: err.message });
   }
 });
