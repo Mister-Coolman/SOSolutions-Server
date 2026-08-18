@@ -1,0 +1,133 @@
+# SOSolutions — Server
+
+Node.js backend for [SOSolutions](https://github.com/Mister-Coolman/SOSolutions), an iOS app
+that lets deaf and hard-of-hearing users hold a live 911 call by text.
+
+The server bridges a real voice call to a text interface: it transcribes the dispatcher's
+speech for the user, and speaks the user's typed replies back to the dispatcher — without
+either side needing special equipment or a relay service.
+
+## How a call works
+
+Each call is a **session**, keyed by a client-generated `sessionId`. A session owns a Twilio
+conference (`room_<sessionId>`) with two legs:
+
+| Leg | Who | Media stream? |
+| --- | --- | --- |
+| `app-<sessionId>` | The user, joined through the Twilio Voice SDK | No |
+| `callee-<sessionId>` | The 911 dispatcher, dialed outbound over PSTN | Yes — inbound track only |
+
+1. The client requests a token (`GET /token`) and opens a WebSocket to `/app`.
+2. `POST /start-session` dials the dispatcher, whose TwiML (`/twiml/callee-join`) starts a
+   `<Stream>` on that leg and joins the conference.
+3. Dispatcher audio arrives at `/media-stream` and is forwarded to **Deepgram**
+   (`nova-2-phonecall`, μ-law 8 kHz, interim results on). Transcripts are pushed to the
+   client over its WebSocket as they arrive.
+4. When the dispatcher joins, the server speaks an intro announcing that the caller is
+   hearing-impaired, gives their location if available, and asks the dispatcher not to hang up.
+5. `POST /speak` synthesizes the user's typed text with **ElevenLabs**, writes an MP3 to
+   disk, and plays it into the call as a **conference announcement** aimed at the
+   dispatcher's participant.
+6. `POST /end-call` speaks a closing message with a callback number, then tells the client
+   to disconnect once that message has finished playing.
+
+**Only the dispatcher's leg is transcribed.** The stream is declared on `/twiml/callee-join`
+with `track: 'inbound_track'`, and `/media-stream` drops any stream whose `role` parameter
+isn't `callee`. The user's own microphone is never sent to Deepgram.
+
+## Why announcements instead of `<Say>`
+
+The obvious way to speak text into a live call is to update the call with `<Say>` TwiML.
+That approach breaks this app.
+
+Updating an in-progress call replaces its current TwiML, which ends the `<Connect><Stream>`
+carrying audio to the server. The transcription WebSocket dies the moment the first reply is
+spoken, and the call can't recover — mid-emergency.
+
+Conference announcements don't have this problem. Calling
+
+```js
+client.conferences(conferenceSid).participants(callSid).update({ announceUrl })
+```
+
+plays audio to a participant *without* redirecting their call leg, so the media stream and
+the Deepgram connection survive the entire call no matter how many replies are spoken.
+
+## The playback queue
+
+Announcements can't overlap — a second one issued while the first is playing truncates it.
+The server serializes them:
+
+- Audio is generated **before** the item is enqueued, so there's no synthesis delay at play time.
+- `drainTtsQueue()` plays one item and sets `announcementPlaying`.
+- Twilio's `announcement-end` conference event releases the lock and advances the queue.
+- If that event never arrives, a fallback timer (`max(45s, words × 150ms + 7s)`) unblocks the
+  queue anyway, so a dropped webhook can't wedge a call permanently.
+- `/end-call` clears anything pending — once the user is leaving, only the goodbye matters —
+  and flags its item `endCallAfter` so the client is told to hang up after it plays.
+
+Each announcement is served as TwiML with a 1.5-second `<Pause>` before `<Play>`, which
+prevents the leading audio from being clipped as the announcement starts.
+
+## API
+
+### HTTP
+
+| Method | Route | Purpose |
+| --- | --- | --- |
+| `GET` | `/token` | Twilio Voice SDK access token (`VoiceGrant`, 1-hour TTL) |
+| `POST` | `/start-session` | Dial the dispatcher and create the conference |
+| `POST` | `/speak` | Synthesize text and queue it for playback (`target`: `callee`, `app`, `both`) |
+| `POST` | `/end-call` | Speak a closing message, then signal the client to disconnect |
+| `POST` | `/mute` | Mute or unmute a conference participant |
+| `POST` | `/twiml/app-join` | TwiML for the client's conference leg |
+| `POST` | `/twiml/callee-join` | TwiML for the dispatcher's leg — starts the media stream |
+| `POST` | `/conference-events` | Twilio conference status callbacks |
+| `POST` | `/call-status` | Twilio call status callbacks |
+| `GET` | `/tts/:file` | Serve a generated MP3 |
+| `GET` | `/tts-twiml/:file` | TwiML wrapper Twilio fetches for an announcement |
+
+### WebSocket
+
+| Path | Direction | Purpose |
+| --- | --- | --- |
+| `/app?sessionId=…` | Client ↔ server | Transcripts, call status, conference and speaking events |
+| `/media-stream` | Twilio → server | Dispatcher audio, forwarded to Deepgram |
+
+Both are kept alive with a 20-second ping/pong heartbeat; unresponsive sockets are terminated.
+
+## Running locally
+
+```bash
+npm install
+cp .env.example .env    # fill in credentials
+node server.js
+```
+
+Twilio needs a publicly reachable URL for webhooks and media streams. For local development:
+
+```bash
+ngrok http 3000
+# set PUBLIC_BASE_URL to the https forwarding address
+```
+
+The server exits at startup if `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`,
+`TWILIO_PHONE_NUMBER`, or `PUBLIC_BASE_URL` are missing.
+
+### Environment
+
+See `.env.example`. Requires Twilio (account SID, auth token, API key/secret, TwiML app SID,
+phone number), Deepgram, and ElevenLabs credentials.
+
+## Housekeeping
+
+Generated MP3s are written to `tmp-tts/` and deleted after ten minutes. Sessions are removed
+once their client socket, both call legs, and all media streams are gone.
+
+## Deployment
+
+Hosted on **Railway**, deployed from `main`.
+
+## Related
+
+- [SOSolutions](https://github.com/Mister-Coolman/SOSolutions) — iOS client (Swift)
