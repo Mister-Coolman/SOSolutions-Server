@@ -165,7 +165,9 @@ function loadAttestKeys() {
 
 function saveAttestKeys() {
   fs.mkdirSync(path.dirname(APP_ATTEST_STORE_PATH), { recursive: true });
-  fs.writeFileSync(APP_ATTEST_STORE_PATH, JSON.stringify(Object.fromEntries(attestKeys)));
+  const tmpPath = `${APP_ATTEST_STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(attestKeys)));
+  fs.renameSync(tmpPath, APP_ATTEST_STORE_PATH);
 }
 
 // Keys from development builds stop working once APP_ATTEST_ALLOW_DEVELOPMENT is turned off.
