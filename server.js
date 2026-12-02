@@ -292,18 +292,31 @@ const CALLEE_LOOKUP_MIN_INTERVAL_MS = 2000;
 
 async function isCalleeInConference(session, { force = false } = {}) {
   if (session.calleeJoined) return true;
-  const { conferenceSid, calleeCallSid } = session;
-  if (!conferenceSid || !calleeCallSid) return false;
+  if (!session.conferenceSid || !session.calleeCallSid) return false;
 
   // At most one Twilio lookup in flight per session, and a "not joined"
   // answer is reused briefly, so repeated registrations or requests can't
-  // flood Twilio while the dispatcher is still ringing. Hang-up passes
-  // force so a just-answered dispatcher isn't mistaken for still ringing.
-  if (session.calleeLookup) return session.calleeLookup;
-  if (!force && Date.now() - (session.calleeLookupAt || 0) < CALLEE_LOOKUP_MIN_INTERVAL_MS) return false;
+  // flood Twilio while the dispatcher is still ringing.
+  if (session.calleeLookup) {
+    const joined = await session.calleeLookup;
+    // Hang-up (force) must not trust a lookup that started before it: the
+    // dispatcher may have answered since. Re-check with a fresh lookup.
+    if (joined || !force) return joined;
+    if (session.calleeJoined) return true;
+    if (!session.conferenceSid || !session.calleeCallSid) return false;
+    if (session.calleeLookup) return session.calleeLookup; // started after ours: fresh enough
+  } else if (!force && Date.now() - (session.calleeLookupAt || 0) < CALLEE_LOOKUP_MIN_INTERVAL_MS) {
+    return false;
+  }
+  return startCalleeLookup(session);
+}
 
+// Starts a Twilio participant lookup and records it as the session's
+// in-flight lookup until it settles.
+function startCalleeLookup(session) {
+  const { conferenceSid, calleeCallSid } = session;
   session.calleeLookupAt = Date.now();
-  session.calleeLookup = (async () => {
+  const lookup = (async () => {
     try {
       const participant = await client
         .conferences(conferenceSid)
@@ -319,12 +332,15 @@ async function isCalleeInConference(session, { force = false } = {}) {
       }
     } catch (err) {
       if (err.status !== 404) console.error('participant lookup error:', err.message);
-    } finally {
-      session.calleeLookup = null;
     }
     return false;
   })();
-  return session.calleeLookup;
+  session.calleeLookup = lookup;
+  // Registered first, so it clears the slot before any awaiting caller resumes.
+  lookup.finally(() => {
+    if (session.calleeLookup === lookup) session.calleeLookup = null;
+  });
+  return lookup;
 }
 
 function findSessionByCallSid(callSid) {
