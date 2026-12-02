@@ -96,6 +96,14 @@ prevents the leading audio from being clipped as the announcement starts.
 
 Both are kept alive with a 20-second ping/pong heartbeat; unresponsive sockets are terminated.
 
+## Security
+
+- **App routes** (`/token`, `/start-session`, `/speak`, `/end-call`, `/mute`, `/fireworks/chat`, `/sessions/:id`, WebSocket `/app`) require the `X-App-Key` header to match `APP_API_KEY`. Requests without it get `401`.
+- **Twilio webhooks** (`/twiml/*`, `/conference-events`, `/call-status`) require a valid `X-Twilio-Signature`. Twilio signs the exact URL it calls, so the TwiML App voice URL must use the same domain as `PUBLIC_BASE_URL`.
+- **Dialing** only allows valid E.164 numbers that start with one of `ALLOWED_DIAL_PREFIXES`. Also restrict Twilio's [Voice Geographic Permissions](https://console.twilio.com/us1/develop/voice/settings/geo-permissions) to the countries you need.
+- **Rate limits** per IP: `/token` 10/min, `/start-session` 5/min, `/fireworks/chat` 10/min.
+- The app key ships inside the app binary, so it stops casual abuse but not a determined attacker. Rotate it if it leaks.
+
 ## Running locally
 
 ```bash
@@ -127,6 +135,9 @@ See `.env.example`.
 | `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID` | Yes | Text-to-speech for the intro and replies |
 | `ELEVENLABS_GOODBYE_VOICE_ID` | No | Voice for the end-of-call message; defaults to `ELEVENLABS_VOICE_ID` |
 | `FIREWORKS_API_KEY` | Yes | Image descriptions (`/fireworks/chat`) |
+| `APP_API_KEY` | Yes | Shared key the iOS app sends as `X-App-Key` on HTTP routes and the `/app` WebSocket. Generate with `openssl rand -hex 32` |
+| `ALLOWED_DIAL_PREFIXES` | No | Comma-separated E.164 prefixes `/start-session` may dial. Default `+1` |
+| `SKIP_TWILIO_SIGNATURE_VALIDATION` | No | `true` disables Twilio signature checks. Local debugging only |
 | `PORT` | No | Defaults to `3000` |
 
 ## Housekeeping
