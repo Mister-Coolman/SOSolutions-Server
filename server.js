@@ -11,8 +11,11 @@ const twilio = require('twilio');
 const { DeepgramClient } = require('@deepgram/sdk');
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.urlencoded({ extended: false }));
-app.use(express.json({ limit: '20mb' }));
+const smallJson = express.json({ limit: '100kb' });
+const imageJson = express.json({ limit: '20mb' });
+app.use((req, res, next) => (req.path === '/fireworks/chat' ? imageJson : smallJson)(req, res, next));
 
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
@@ -29,6 +32,12 @@ const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY;
 const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID;
 const ELEVENLABS_GOODBYE_VOICE_ID = process.env.ELEVENLABS_GOODBYE_VOICE_ID || ELEVENLABS_VOICE_ID;
 const FIREWORKS_API_KEY = process.env.FIREWORKS_API_KEY;
+const APP_API_KEY = process.env.APP_API_KEY;
+const ALLOWED_DIAL_PREFIXES = (process.env.ALLOWED_DIAL_PREFIXES || '+1')
+  .split(',')
+  .map((prefix) => prefix.trim())
+  .filter(Boolean);
+const SKIP_TWILIO_SIGNATURE_VALIDATION = process.env.SKIP_TWILIO_SIGNATURE_VALIDATION === 'true';
 const PORT = process.env.PORT || 3000;
 
 const REQUIRED_ENV = {
@@ -43,6 +52,7 @@ const REQUIRED_ENV = {
   ELEVENLABS_API_KEY,
   ELEVENLABS_VOICE_ID,
   FIREWORKS_API_KEY,
+  APP_API_KEY,
 };
 const missingEnv = Object.keys(REQUIRED_ENV).filter((name) => !REQUIRED_ENV[name]);
 if (missingEnv.length) {
@@ -52,6 +62,67 @@ if (missingEnv.length) {
 
 const client = twilio(ACCOUNT_SID, AUTH_TOKEN);
 const deepgram = new DeepgramClient(DEEPGRAM_API_KEY);
+
+// -------------------- Request authentication --------------------
+
+function safeEqual(a, b) {
+  const aBuf = Buffer.from(String(a || ''));
+  const bBuf = Buffer.from(String(b || ''));
+  return aBuf.length === bBuf.length && crypto.timingSafeEqual(aBuf, bBuf);
+}
+
+function hasValidAppKey(headers) {
+  return safeEqual(headers['x-app-key'], APP_API_KEY);
+}
+
+// Routes called by the iOS app must send X-App-Key: <APP_API_KEY>.
+function requireAppKey(req, res, next) {
+  if (!hasValidAppKey(req.headers)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+}
+
+// Routes called by Twilio must carry a valid X-Twilio-Signature.
+// Twilio signs the exact public URL it requested, so PUBLIC_BASE_URL must match
+// the domain configured in Twilio (TwiML App voice URL, callbacks).
+function requireTwilioSignature(req, res, next) {
+  if (SKIP_TWILIO_SIGNATURE_VALIDATION) return next();
+  const signature = req.get('x-twilio-signature');
+  const url = `${PUBLIC_BASE_URL}${req.originalUrl}`;
+  if (!signature || !twilio.validateRequest(AUTH_TOKEN, signature, url, req.body || {})) {
+    console.warn(`Rejected Twilio webhook with invalid signature: ${req.method} ${req.path}`);
+    return res.sendStatus(403);
+  }
+  next();
+}
+
+function rateLimit({ windowMs, max }) {
+  const hits = new Map();
+  setInterval(() => hits.clear(), windowMs).unref();
+  return (req, res, next) => {
+    const count = (hits.get(req.ip) || 0) + 1;
+    hits.set(req.ip, count);
+    if (count > max) {
+      return res.status(429).json({ error: 'Too many requests' });
+    }
+    next();
+  };
+}
+
+const tokenLimiter = rateLimit({ windowMs: 60_000, max: 10 });
+const dialLimiter = rateLimit({ windowMs: 60_000, max: 5 });
+const fireworksLimiter = rateLimit({ windowMs: 60_000, max: 10 });
+
+const E164_PATTERN = /^\+[1-9]\d{7,14}$/;
+
+function isAllowedDialTarget(to) {
+  return (
+    typeof to === 'string' &&
+    E164_PATTERN.test(to) &&
+    ALLOWED_DIAL_PREFIXES.some((prefix) => to.startsWith(prefix))
+  );
+}
 
 // sessionId -> session state
 const sessions = Object.create(null);
@@ -247,6 +318,10 @@ wss.on('connection', (ws, req) => {
 
   // App WebSocket: ws://host/app?sessionId=...
   if (pathname === '/app') {
+    if (!hasValidAppKey(req.headers)) {
+      ws.close(1008, 'Unauthorized');
+      return;
+    }
     const sessionIdFromQuery = url.searchParams.get('sessionId') || null;
     if (sessionIdFromQuery) {
       const session = getOrCreateSession(sessionIdFromQuery);
@@ -324,9 +399,6 @@ wss.on('connection', (ws, req) => {
 
       switch (msg.event) {
         case 'start': {
-            console.log('RAW TWILIO START EVENT:');
-            console.log(JSON.stringify(msg, null, 2));
-          
             streamSid = msg.start?.streamSid || null;
             callSid = msg.start?.callSid || null;
           
@@ -341,12 +413,7 @@ wss.on('connection', (ws, req) => {
           
             // Ignore stray streams that are not the callee transcription leg
             if (!sessionId || role !== 'callee') {
-              console.log('Ignoring non-callee or untagged media stream', {
-                callSid,
-                streamSid,
-                customParameters: params,
-                tracks: msg.start?.tracks
-              });
+              console.log(`Ignoring non-callee or untagged media stream ${callSid}`);
               return;
             }
           
@@ -420,9 +487,9 @@ wss.on('connection', (ws, req) => {
 
 // -------------------- Twilio Voice SDK token --------------------
 
-app.get('/token', (req, res) => {
+app.get('/token', requireAppKey, tokenLimiter, (req, res) => {
   try {
-    const identity = req.query.identity || `user_${crypto.randomUUID()}`;
+    const identity = `user_${crypto.randomUUID()}`;
     const AccessToken = twilio.jwt.AccessToken;
     const VoiceGrant = AccessToken.VoiceGrant;
 
@@ -435,7 +502,7 @@ app.get('/token', (req, res) => {
 
     token.addGrant(new VoiceGrant({
       outgoingApplicationSid: TWIML_APP_SID,
-      incomingAllow: true,
+      incomingAllow: false,
     }));
 
     res.json({
@@ -450,10 +517,13 @@ app.get('/token', (req, res) => {
 
 // -------------------- Session bootstrap --------------------
 
-app.post('/start-session', async (req, res) => {
+app.post('/start-session', requireAppKey, dialLimiter, async (req, res) => {
     const { sessionId, to } = req.body;
     if (!sessionId || !to) {
       return res.status(400).json({ error: 'sessionId and to are required' });
+    }
+    if (!isAllowedDialTarget(to)) {
+      return res.status(403).json({ error: 'Destination number not allowed' });
     }
   
     try {
@@ -461,8 +531,6 @@ app.post('/start-session', async (req, res) => {
   
       const calleeJoinUrl =
         `${PUBLIC_BASE_URL}/twiml/callee-join?sessionId=${encodeURIComponent(sessionId)}`;
-  
-      console.log('Creating callee call with URL:', calleeJoinUrl);
   
       const calleeCall = await client.calls.create({
         to,
@@ -493,15 +561,11 @@ app.post('/start-session', async (req, res) => {
 
 // App joins the conference as a live participant.
 // No media stream here, so the app user's own voice is not transcribed.
-app.post('/twiml/app-join', (req, res) => {
-    console.log('APP JOIN HIT');
-    console.log('app-join body:', req.body);
-    console.log('app-join query:', req.query);
+app.post('/twiml/app-join', requireTwilioSignature, (req, res) => {
   
     const sessionId = req.body.sessionId || req.query.sessionId;
   
     if (!sessionId) {
-      console.log('APP JOIN MISSING sessionId');
       return res.type('text/xml').send('<Response><Say>Missing session ID.</Say></Response>');
     }
   
@@ -524,13 +588,10 @@ app.post('/twiml/app-join', (req, res) => {
       session.roomName
     );
   
-    const xml = twiml.toString();
-    console.log('APP TWIML:\n', xml);
-  
-    res.type('text/xml').send(xml);
+    res.type('text/xml').send(twiml.toString());
   });
 // Callee joins the conference and ONLY this leg is streamed for transcription.
-app.post('/twiml/callee-join', (req, res) => {
+app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
   const sessionId = req.body.sessionId || req.query.sessionId;
   if (!sessionId) {
     return res.type('text/xml').send('<Response><Say>Missing session ID.</Say></Response>');
@@ -562,9 +623,6 @@ app.post('/twiml/callee-join', (req, res) => {
     },
     session.roomName
   );
-  const xml = twiml.toString();
-  console.log('CALLEE TWIML:\n', xml);
-
   res.type('text/xml').send(twiml.toString());
 });
 
@@ -618,7 +676,7 @@ async function drainTtsQueue(session) {
         .participants(callSid)
         .update({ announceUrl: item.announceUrl, announceMethod: 'GET' });
     }
-    console.log(`[TTS] Playing for session ${session.sessionId} (fallback in ${fallbackMs}ms): "${(item.text || '').slice(0, 60)}"`);
+    console.log(`[TTS] Playing for session ${session.sessionId} (fallback in ${fallbackMs}ms)`);
   } catch (err) {
     clearTimeout(fallbackTimer);
     console.error('drainTtsQueue announce error:', err.message);
@@ -692,7 +750,7 @@ async function playIntroMessage(session) {
 
 // -------------------- Status callbacks --------------------
 
-app.post('/conference-events', (req, res) => {
+app.post('/conference-events', requireTwilioSignature, (req, res) => {
   const {
     ConferenceSid,
     FriendlyName,
@@ -766,7 +824,7 @@ app.post('/conference-events', (req, res) => {
   res.sendStatus(200);
 });
 
-app.post('/call-status', (req, res) => {
+app.post('/call-status', requireTwilioSignature, (req, res) => {
   const { CallSid, CallStatus } = req.body;
   const session = findSessionByCallSid(CallSid);
 
@@ -794,7 +852,7 @@ app.post('/call-status', (req, res) => {
 
 // -------------------- Conference participant controls --------------------
 
-app.post('/mute', async (req, res) => {
+app.post('/mute', requireAppKey, async (req, res) => {
   const { sessionId, target = 'app', muted = true } = req.body;
   const session = sessions[sessionId];
   if (!session?.conferenceSid) {
@@ -825,7 +883,7 @@ app.post('/mute', async (req, res) => {
 
 // -------------------- ElevenLabs TTS via conference announcement --------------------
 
-app.post('/speak', async (req, res) => {
+app.post('/speak', requireAppKey, async (req, res) => {
   const { sessionId, text, target = 'callee' } = req.body;
 
   if (!sessionId || !text) {
@@ -883,7 +941,7 @@ app.post('/speak', async (req, res) => {
 
 // Graceful end-of-call: speak a goodbye message with callback number to the
 // dispatcher, then signal the iOS app to disconnect once it has finished.
-app.post('/end-call', async (req, res) => {
+app.post('/end-call', requireAppKey, async (req, res) => {
   const { sessionId } = req.body;
   if (!sessionId) {
     return res.status(400).json({ error: 'sessionId required' });
@@ -1005,7 +1063,7 @@ function stripReasoningFromResponse(data) {
   return data;
 }
 
-app.post('/fireworks/chat', async (req, res) => {
+app.post('/fireworks/chat', requireAppKey, fireworksLimiter, async (req, res) => {
   try {
     const response = await axios.post(
       'https://api.fireworks.ai/inference/v1/chat/completions',
@@ -1038,7 +1096,7 @@ app.get('/health', (req, res) => {
   });
 });
 
-app.get('/sessions/:sessionId', (req, res) => {
+app.get('/sessions/:sessionId', requireAppKey, (req, res) => {
   const session = sessions[req.params.sessionId];
   if (!session) return res.status(404).json({ error: 'Not found' });
 
