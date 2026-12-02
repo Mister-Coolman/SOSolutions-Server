@@ -288,27 +288,43 @@ function getOrCreateSession(sessionId) {
 // Whether the dispatcher is in the conference. Trusts the participant-join
 // webhook when it has arrived; otherwise asks Twilio, since that webhook can
 // lag behind the dispatcher actually joining.
-async function isCalleeInConference(session) {
+const CALLEE_LOOKUP_MIN_INTERVAL_MS = 2000;
+
+async function isCalleeInConference(session, { force = false } = {}) {
   if (session.calleeJoined) return true;
   const { conferenceSid, calleeCallSid } = session;
   if (!conferenceSid || !calleeCallSid) return false;
-  try {
-    const participant = await client
-      .conferences(conferenceSid)
-      .participants(calleeCallSid)
-      .fetch();
-    // A leave/end event may have landed while we waited; don't overwrite it.
-    if (session.conferenceSid !== conferenceSid || session.calleeCallSid !== calleeCallSid) {
-      return session.calleeJoined;
+
+  // At most one Twilio lookup in flight per session, and a "not joined"
+  // answer is reused briefly, so repeated registrations or requests can't
+  // flood Twilio while the dispatcher is still ringing. Hang-up passes
+  // force so a just-answered dispatcher isn't mistaken for still ringing.
+  if (session.calleeLookup) return session.calleeLookup;
+  if (!force && Date.now() - (session.calleeLookupAt || 0) < CALLEE_LOOKUP_MIN_INTERVAL_MS) return false;
+
+  session.calleeLookupAt = Date.now();
+  session.calleeLookup = (async () => {
+    try {
+      const participant = await client
+        .conferences(conferenceSid)
+        .participants(calleeCallSid)
+        .fetch();
+      // A leave/end event may have landed while we waited; don't overwrite it.
+      if (session.conferenceSid !== conferenceSid || session.calleeCallSid !== calleeCallSid) {
+        return session.calleeJoined;
+      }
+      if (participant && participant.status !== 'left') {
+        session.calleeJoined = true;
+        return true;
+      }
+    } catch (err) {
+      if (err.status !== 404) console.error('participant lookup error:', err.message);
+    } finally {
+      session.calleeLookup = null;
     }
-    if (participant && participant.status !== 'left') {
-      session.calleeJoined = true;
-      return true;
-    }
-  } catch (err) {
-    if (err.status !== 404) console.error('participant lookup error:', err.message);
-  }
-  return false;
+    return false;
+  })();
+  return session.calleeLookup;
 }
 
 function findSessionByCallSid(callSid) {
@@ -1244,7 +1260,7 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
   // Dispatcher hasn't answered (still ringing, or already gone): stop the
   // ringing leg so their phone doesn't keep ringing, skip the goodbye, and
   // tell the app to hang up now.
-  const calleeInConference = await isCalleeInConference(session);
+  const calleeInConference = await isCalleeInConference(session, { force: true });
   if (!calleeInConference) {
     if (session.calleeCallSid) {
       const calleeSid = session.calleeCallSid;
