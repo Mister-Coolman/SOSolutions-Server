@@ -104,6 +104,18 @@ Both are kept alive with a 20-second ping/pong heartbeat; unresponsive sockets a
 - **Rate limits** per IP: `/token` 10/min, `/start-session` 5/min, `/fireworks/chat` 10/min.
 - The app key ships inside the app binary, so it stops casual abuse but not a determined attacker. Rotate it if it leaks.
 
+### App Attest
+
+[App Attest](https://developer.apple.com/documentation/devicecheck/establishing-your-app-s-integrity) proves a request came from a genuine copy of the app on a real Apple device, which the bundled `APP_API_KEY` alone can't.
+
+1. The app gets a single-use challenge from `GET /attest/challenge`, creates a device key, and sends Apple's attestation to `POST /attest/register`. This happens once per install.
+2. To get a session, the app signs a fresh challenge with that key and sends it to `POST /attest/session`, which returns a bearer token valid for 4 hours.
+3. With `REQUIRE_APP_ATTEST=true`, every app route and the `/app` WebSocket need `Authorization: Bearer <token>` in addition to `X-App-Key`.
+
+Rollout: set `APPLE_TEAM_ID` and `APP_BUNDLE_ID` first and ship the app update. Turn on `REQUIRE_APP_ATTEST` once every user has that build. Simulators don't support App Attest, so they stop working once it's required.
+
+Device keys are stored in `APP_ATTEST_STORE_PATH`. Railway's filesystem is wiped on redeploy, so mount a volume and point this at it. If keys are lost, the app attests a new key automatically. Session tokens are signed with a per-process secret, so a restart makes the app request a new token.
+
 ## Running locally
 
 ```bash
@@ -138,6 +150,10 @@ See `.env.example`.
 | `APP_API_KEY` | Yes | Shared key the iOS app sends as `X-App-Key` on HTTP routes and the `/app` WebSocket. Generate with `openssl rand -hex 32` |
 | `ALLOWED_DIAL_PREFIXES` | No | Comma-separated E.164 prefixes `/start-session` may dial. Default `+1` |
 | `SKIP_TWILIO_SIGNATURE_VALIDATION` | No | `true` disables Twilio signature checks. Local debugging only |
+| `APPLE_TEAM_ID`, `APP_BUNDLE_ID` | No | Enable App Attest (`/attest/*` routes). Bundle ID is `SOSolutions.SOSolutions` |
+| `REQUIRE_APP_ATTEST` | No | `true` makes every app request also need an App Attest bearer token |
+| `APP_ATTEST_ALLOW_DEVELOPMENT` | No | `true` accepts development attestations from Xcode builds |
+| `APP_ATTEST_STORE_PATH` | No | JSON file for attested device keys. Default `./data/app-attest-keys.json` |
 | `PORT` | No | Defaults to `3000` |
 
 ## Housekeeping

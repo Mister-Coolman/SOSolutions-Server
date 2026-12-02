@@ -19,8 +19,12 @@
     "elevenlabs-node": "^2.0.3",
     "express": "^5.2.1",
     "http": "^0.0.1-security",
+    "node-app-attest": "^2.2.0",
     "twilio": "^5.12.2",
     "undici": "^7.24.6",
     "ws": "^8.19.0"
+  },
+  "engines": {
+    "node": ">=22.12"
   }
 }
