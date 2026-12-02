@@ -22,14 +22,31 @@ const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
 const TWILIO_API_KEY = process.env.TWILIO_API_KEY;
 const TWILIO_API_SECRET = process.env.TWILIO_API_SECRET;
 const TWIML_APP_SID = process.env.TWIML_APP_SID;
-const TWILIO_PHONE_NUMBER = process.env.TWILIO_NUMBER;
+const TWILIO_PHONE_NUMBER = process.env.TWILIO_PHONE_NUMBER || process.env.TWILIO_NUMBER;
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || process.env.NGROK_URL || '').replace(/\/$/, '');
 const DEEPGRAM_API_KEY = process.env.DEEPGRAM_API_KEY;
 const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY;
+const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID;
+const ELEVENLABS_GOODBYE_VOICE_ID = process.env.ELEVENLABS_GOODBYE_VOICE_ID || ELEVENLABS_VOICE_ID;
+const FIREWORKS_API_KEY = process.env.FIREWORKS_API_KEY;
 const PORT = process.env.PORT || 3000;
 
-if (!ACCOUNT_SID || !AUTH_TOKEN || !TWILIO_PHONE_NUMBER || !PUBLIC_BASE_URL) {
-  console.error('Missing required env vars. Need at least TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER, PUBLIC_BASE_URL/NGROK_URL');
+const REQUIRED_ENV = {
+  TWILIO_ACCOUNT_SID: ACCOUNT_SID,
+  TWILIO_AUTH_TOKEN: AUTH_TOKEN,
+  TWILIO_API_KEY,
+  TWILIO_API_SECRET,
+  TWIML_APP_SID,
+  TWILIO_PHONE_NUMBER,
+  PUBLIC_BASE_URL,
+  DEEPGRAM_API_KEY,
+  ELEVENLABS_API_KEY,
+  ELEVENLABS_VOICE_ID,
+  FIREWORKS_API_KEY,
+};
+const missingEnv = Object.keys(REQUIRED_ENV).filter((name) => !REQUIRED_ENV[name]);
+if (missingEnv.length) {
+  console.error(`Missing required env vars: ${missingEnv.join(', ')}`);
   process.exit(1);
 }
 
@@ -406,10 +423,6 @@ wss.on('connection', (ws, req) => {
 app.get('/token', (req, res) => {
   try {
     const identity = req.query.identity || `user_${crypto.randomUUID()}`;
-    if (!TWILIO_API_KEY || !TWILIO_API_SECRET || !TWIML_APP_SID) {
-      return res.status(500).json({ error: 'Missing TWILIO_API_KEY, TWILIO_API_SECRET, or TWIML_APP_SID' });
-    }
-
     const AccessToken = twilio.jwt.AccessToken;
     const VoiceGrant = AccessToken.VoiceGrant;
 
@@ -621,23 +634,9 @@ async function enqueueTts(session, item) {
   await drainTtsQueue(session);
 }
 
-// -------------------- Intro message --------------------
-
-async function playIntroMessage(session) {
-  if (!session.conferenceSid || !session.calleeCallSid) return;
-
-  const parts = [
-    'This call is from a hearing-impaired person using the SOSolutions app.',
-  ];
-  if (session.callerLocation) {
-    parts.push(`They are located at ${session.callerLocation}.`);
-  }
-  parts.push('Please do not hang up.');
-
-  const text = parts.join(' ');
-
+async function synthesizeToAnnounceUrl(text, voiceId) {
   const elevenRes = await fetch(
-    'https://api.elevenlabs.io/v1/text-to-speech/7EzWGsX10sAS4c9m9cPf',
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
     {
       method: 'POST',
       headers: {
@@ -661,7 +660,25 @@ async function playIntroMessage(session) {
   fs.writeFileSync(filePath, audioBuffer);
   scheduleTtsFileDelete(filePath);
 
-  const announceUrl = `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`;
+  return `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`;
+}
+
+// -------------------- Intro message --------------------
+
+async function playIntroMessage(session) {
+  if (!session.conferenceSid || !session.calleeCallSid) return;
+
+  const parts = [
+    'This call is from a hearing-impaired person using the SOSolutions app.',
+  ];
+  if (session.callerLocation) {
+    parts.push(`They are located at ${session.callerLocation}.`);
+  }
+  parts.push('Please do not hang up.');
+
+  const text = parts.join(' ');
+
+  const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
 
   await enqueueTts(session, {
     announceUrl,
@@ -821,39 +838,7 @@ app.post('/speak', async (req, res) => {
   }
 
   try {
-    const elevenRes = await fetch(
-      'https://api.elevenlabs.io/v1/text-to-speech/7EzWGsX10sAS4c9m9cPf',
-      {
-        method: 'POST',
-        headers: {
-          'xi-api-key': ELEVENLABS_API_KEY,
-          'Content-Type': 'application/json',
-          'Accept': 'audio/mpeg',
-        },
-        body: JSON.stringify({
-          text,
-          model_id: 'eleven_multilingual_v2',
-        }),
-      }
-    );
-
-    if (!elevenRes.ok) {
-      const errText = await elevenRes.text();
-      throw new Error(`ElevenLabs error ${elevenRes.status}: ${errText}`);
-    }
-
-    const audioBuffer = Buffer.from(await elevenRes.arrayBuffer());
-    if (!audioBuffer.length) {
-      throw new Error('ElevenLabs returned empty audio');
-    }
-
-    const fileId = crypto.randomUUID();
-    const fileName = `${fileId}.mp3`;
-    const filePath = path.join(ttsDir, fileName);
-    fs.writeFileSync(filePath, audioBuffer);
-    scheduleTtsFileDelete(filePath);
-
-    const announceUrl = `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`;
+    const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
 
     const targetCallSids = [];
     if (target === 'callee' || target === 'both') {
@@ -928,32 +913,7 @@ app.post('/end-call', async (req, res) => {
   }
 
   try {
-    const elevenRes = await fetch(
-      'https://api.elevenlabs.io/v1/text-to-speech/JBFqnCBsd6RMkjVDRZzb',
-      {
-        method: 'POST',
-        headers: {
-          'xi-api-key': ELEVENLABS_API_KEY,
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
-        },
-        body: JSON.stringify({ text, model_id: 'eleven_multilingual_v2' }),
-      }
-    );
-
-    if (!elevenRes.ok) {
-      throw new Error(`ElevenLabs error ${elevenRes.status}: ${await elevenRes.text()}`);
-    }
-
-    const audioBuffer = Buffer.from(await elevenRes.arrayBuffer());
-    if (!audioBuffer.length) throw new Error('ElevenLabs returned empty audio');
-
-    const fileName = `${crypto.randomUUID()}.mp3`;
-    const filePath = path.join(ttsDir, fileName);
-    fs.writeFileSync(filePath, audioBuffer);
-    scheduleTtsFileDelete(filePath);
-
-    const announceUrl = `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`;
+    const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_GOODBYE_VOICE_ID);
 
     await enqueueTts(session, {
       announceUrl,
@@ -1052,7 +1012,7 @@ app.post('/fireworks/chat', async (req, res) => {
       req.body,
       {
         headers: {
-          Authorization: `Bearer ${process.env.FIREWORKS_API_KEY}`,
+          Authorization: `Bearer ${FIREWORKS_API_KEY}`,
           'Content-Type': 'application/json',
         },
       }
