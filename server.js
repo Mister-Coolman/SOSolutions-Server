@@ -285,6 +285,27 @@ function getOrCreateSession(sessionId) {
   return sessions[sessionId];
 }
 
+// Whether the dispatcher is in the conference. Trusts the participant-join
+// webhook when it has arrived; otherwise asks Twilio, since that webhook can
+// lag behind the dispatcher actually joining.
+async function isCalleeInConference(session) {
+  if (session.calleeJoined) return true;
+  if (!session.conferenceSid || !session.calleeCallSid) return false;
+  try {
+    const participant = await client
+      .conferences(session.conferenceSid)
+      .participants(session.calleeCallSid)
+      .fetch();
+    if (participant && participant.status !== 'left') {
+      session.calleeJoined = true;
+      return true;
+    }
+  } catch (err) {
+    if (err.status !== 404) console.error('participant lookup error:', err.message);
+  }
+  return false;
+}
+
 function findSessionByCallSid(callSid) {
   if (!callSid) return null;
   for (const session of Object.values(sessions)) {
@@ -469,6 +490,8 @@ wss.on('connection', (ws, req) => {
           appCallSid: session.appCallSid,
           calleeCallSid: session.calleeCallSid,
           conferenceSid: session.conferenceSid,
+          // Lets a reconnecting app recover state it missed while offline.
+          calleeJoined: session.calleeJoined,
         });
       }
     });
@@ -1133,7 +1156,7 @@ app.post('/speak', requireClientAuth, async (req, res) => {
   if (session.ending) {
     return res.status(409).json({ error: 'Call is ending' });
   }
-  if ((target === 'callee' || target === 'both') && !session.calleeJoined) {
+  if ((target === 'callee' || target === 'both') && !(await isCalleeInConference(session))) {
     return res.status(409).json({ error: 'Dispatcher has not answered yet' });
   }
 
@@ -1203,8 +1226,9 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
   // Dispatcher hasn't answered (still ringing, or already gone): stop the
   // ringing leg so their phone doesn't keep ringing, skip the goodbye, and
   // tell the app to hang up now.
-  if (!session.conferenceSid || !session.calleeCallSid || !session.calleeJoined) {
-    if (session.calleeCallSid && !session.calleeJoined) {
+  const calleeInConference = await isCalleeInConference(session);
+  if (!calleeInConference) {
+    if (session.calleeCallSid) {
       const calleeSid = session.calleeCallSid;
       // 'canceled' only works while ringing; if they answered in the meantime, end it.
       client.calls(calleeSid).update({ status: 'canceled' })
