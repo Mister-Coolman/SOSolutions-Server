@@ -290,12 +290,17 @@ function getOrCreateSession(sessionId) {
 // lag behind the dispatcher actually joining.
 async function isCalleeInConference(session) {
   if (session.calleeJoined) return true;
-  if (!session.conferenceSid || !session.calleeCallSid) return false;
+  const { conferenceSid, calleeCallSid } = session;
+  if (!conferenceSid || !calleeCallSid) return false;
   try {
     const participant = await client
-      .conferences(session.conferenceSid)
-      .participants(session.calleeCallSid)
+      .conferences(conferenceSid)
+      .participants(calleeCallSid)
       .fetch();
+    // A leave/end event may have landed while we waited; don't overwrite it.
+    if (session.conferenceSid !== conferenceSid || session.calleeCallSid !== calleeCallSid) {
+      return session.calleeJoined;
+    }
     if (participant && participant.status !== 'left') {
       session.calleeJoined = true;
       return true;
@@ -482,7 +487,7 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'register' && msg.sessionId) {
         const session = getOrCreateSession(msg.sessionId);
         session.appWs = ws;
-        notifyApp(session, {
+        const sendRegistered = () => notifyApp(session, {
           type: 'server',
           event: 'registered',
           sessionId: session.sessionId,
@@ -493,6 +498,19 @@ wss.on('connection', (ws, req) => {
           // Lets a reconnecting app recover state it missed while offline.
           calleeJoined: session.calleeJoined,
         });
+        sendRegistered();
+
+        // The join webhook may be late or lost; confirm with Twilio and, if
+        // the dispatcher is there, tell this socket (if it's still the app's).
+        if (!session.calleeJoined && session.conferenceSid && session.calleeCallSid) {
+          isCalleeInConference(session)
+            .then((joined) => {
+              if (joined && sessions[session.sessionId] === session && session.appWs === ws) {
+                sendRegistered();
+              }
+            })
+            .catch((err) => console.error('register lookup error:', err.message));
+        }
       }
     });
 
