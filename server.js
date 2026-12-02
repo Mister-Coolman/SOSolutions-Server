@@ -274,6 +274,8 @@ function getOrCreateSession(sessionId) {
       callerNumber: null,
       callerLocation: null,
       introPlayed: false,
+      calleeJoined: false, // dispatcher has actually joined the conference
+      ending: false,       // caller hung up; goodbye in progress
       ttsQueue: [],
       announcementPlaying: false,
       currentlyPlayingItem: null,
@@ -576,6 +578,7 @@ wss.on('connection', (ws, req) => {
           try { deepgramLive?.finish(); } catch {}
           if (sessionId && callSid && sessions[sessionId]?.streams?.[callSid]) {
             delete sessions[sessionId].streams[callSid];
+            cleanupSessionIfEmpty(sessionId);
           }
           break;
         }
@@ -823,8 +826,8 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
  */
 
 async function drainTtsQueue(session) {
-  if (session.announcementPlaying || session.ttsQueue.length === 0) return;
-  if (!session.conferenceSid) return;
+  if (session.announcementPlaying || session.ttsQueue.length === 0) return null;
+  if (!session.conferenceSid) return null;
 
   const item = session.ttsQueue.shift();
   session.announcementPlaying = true;
@@ -869,15 +872,21 @@ async function drainTtsQueue(session) {
     clearTimeout(fallbackTimer);
     console.error('drainTtsQueue announce error:', err.message);
     session.announcementPlaying = false;
+    session.currentlyPlayingItem = null;
     // Skip failed item and try the next one
     drainTtsQueue(session).catch(e => console.error('drainTtsQueue retry error:', e.message));
+    return { item, error: err };
   }
+  return { item };
 }
 
+// Queues an item and starts playback if idle. Throws if this item was played
+// straight away and Twilio rejected it, so callers can report the failure.
 async function enqueueTts(session, item) {
   session.ttsQueue.push(item);
   console.log(`TTS enqueued for session ${session.sessionId} (queue depth: ${session.ttsQueue.length}, playing: ${session.announcementPlaying})`);
-  await drainTtsQueue(session);
+  const result = await drainTtsQueue(session);
+  if (result?.item === item && result.error) throw result.error;
 }
 
 async function synthesizeToAnnounceUrl(text, voiceId) {
@@ -950,9 +959,18 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
   const roomName = FriendlyName || '';
   const sessionId = roomName.startsWith('room_') ? roomName.slice(5) : null;
 
-  if (sessionId) {
-    const session = getOrCreateSession(sessionId);
-    session.conferenceSid = ConferenceSid || session.conferenceSid;
+  // Departure/end callbacks can arrive after the session was freed; don't
+  // recreate it (or reattach the ended conference) for those.
+  const isTeardownEvent =
+    StatusCallbackEvent === 'participant-leave' || StatusCallbackEvent === 'conference-end';
+  const session = !sessionId ? null
+    : isTeardownEvent ? sessions[sessionId] || null
+    : getOrCreateSession(sessionId);
+
+  if (session) {
+    if (!isTeardownEvent) {
+      session.conferenceSid = ConferenceSid || session.conferenceSid;
+    }
 
     if (ParticipantLabel === session.appParticipantLabel) {
       session.appCallSid = CallSid || session.appCallSid;
@@ -962,9 +980,15 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
     }
 
     // Track legs leaving so the session can be freed once everything is gone.
+    if (StatusCallbackEvent === 'participant-join' && ParticipantLabel === session.calleeParticipantLabel) {
+      session.calleeJoined = true;
+    }
     if (StatusCallbackEvent === 'participant-leave') {
       if (ParticipantLabel === session.appParticipantLabel) session.appCallSid = null;
-      if (ParticipantLabel === session.calleeParticipantLabel) session.calleeCallSid = null;
+      if (ParticipantLabel === session.calleeParticipantLabel) {
+        session.calleeCallSid = null;
+        session.calleeJoined = false;
+      }
     }
 
     if (
@@ -1014,9 +1038,9 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
     });
   }
 
-  if (sessionId && StatusCallbackEvent === 'conference-end' && sessions[sessionId]) {
-    const session = sessions[sessionId];
+  if (session && StatusCallbackEvent === 'conference-end') {
     session.appCallSid = null;
+    session.calleeJoined = false;
     session.calleeCallSid = null;
     session.conferenceSid = null;
     session.ttsQueue = [];
@@ -1106,9 +1130,19 @@ app.post('/speak', requireClientAuth, async (req, res) => {
   if (!session?.conferenceSid) {
     return res.status(409).json({ error: 'Conference not ready' });
   }
+  if (session.ending) {
+    return res.status(409).json({ error: 'Call is ending' });
+  }
+  if ((target === 'callee' || target === 'both') && !session.calleeJoined) {
+    return res.status(409).json({ error: 'Dispatcher has not answered yet' });
+  }
 
   try {
     const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
+    // The caller may have hung up while the audio was being generated.
+    if (session.ending) {
+      return res.status(409).json({ error: 'Call is ending' });
+    }
 
     const targetCallSids = [];
     if (target === 'callee' || target === 'both') {
@@ -1164,11 +1198,21 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
     return res.status(404).json({ error: 'Session not found' });
   }
 
-  // No conference yet (callee never answered, or already torn down) — skip the
-  // TTS and tell the app to hang up immediately.
-  if (!session.conferenceSid || !session.calleeCallSid) {
-    notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso(), reason: 'no-conference' });
-    return res.json({ ok: true, skipped: 'no-conference' });
+  session.ending = true;
+
+  // Dispatcher hasn't answered (still ringing, or already gone): stop the
+  // ringing leg so their phone doesn't keep ringing, skip the goodbye, and
+  // tell the app to hang up now.
+  if (!session.conferenceSid || !session.calleeCallSid || !session.calleeJoined) {
+    if (session.calleeCallSid && !session.calleeJoined) {
+      const calleeSid = session.calleeCallSid;
+      // 'canceled' only works while ringing; if they answered in the meantime, end it.
+      client.calls(calleeSid).update({ status: 'canceled' })
+        .catch(() => client.calls(calleeSid).update({ status: 'completed' }))
+        .catch(err => console.error('cancel ringing leg error:', err.message));
+    }
+    notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso(), reason: 'not-answered' });
+    return res.json({ ok: true, skipped: 'not-answered' });
   }
 
   // Drop any pending TTS items — the user is leaving, only the goodbye matters.
