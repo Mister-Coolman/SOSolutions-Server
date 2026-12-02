@@ -111,13 +111,23 @@ ngrok http 3000
 # set PUBLIC_BASE_URL to the https forwarding address
 ```
 
-The server exits at startup if `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`,
-`TWILIO_PHONE_NUMBER`, or `PUBLIC_BASE_URL` are missing.
+The server exits at startup and lists every missing variable if any required one is unset.
 
 ### Environment
 
-See `.env.example`. Requires Twilio (account SID, auth token, API key/secret, TwiML app SID,
-phone number), Deepgram, and ElevenLabs credentials.
+See `.env.example`.
+
+| Variable | Required | Purpose |
+| --- | --- | --- |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` | Yes | Twilio REST client |
+| `TWILIO_API_KEY`, `TWILIO_API_SECRET`, `TWIML_APP_SID` | Yes | Voice SDK access tokens (`/token`) |
+| `TWILIO_PHONE_NUMBER` | Yes | Caller ID for the outbound dispatcher leg (legacy name `TWILIO_NUMBER` also accepted) |
+| `PUBLIC_BASE_URL` | Yes | Public https URL for Twilio webhooks and media streams (legacy name `NGROK_URL` also accepted) |
+| `DEEPGRAM_API_KEY` | Yes | Speech-to-text |
+| `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID` | Yes | Text-to-speech for the intro and replies |
+| `ELEVENLABS_GOODBYE_VOICE_ID` | No | Voice for the end-of-call message; defaults to `ELEVENLABS_VOICE_ID` |
+| `FIREWORKS_API_KEY` | Yes | Image descriptions (`/fireworks/chat`) |
+| `PORT` | No | Defaults to `3000` |
 
 ## Housekeeping
 
