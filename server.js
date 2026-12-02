@@ -153,7 +153,7 @@ const ATTEST_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
 // Derived from the Twilio auth token (never shipped in the app) so tokens survive restarts.
 const attestSessionSecret = crypto.createHmac('sha256', AUTH_TOKEN).update('app-attest-session').digest();
 const attestChallenges = new Map(); // challenge -> expiresAt
-const attestKeys = loadAttestKeys(); // keyId -> { publicKey, signCount }
+const attestKeys = loadAttestKeys(); // keyId -> { publicKey, signCount, environment }
 
 function loadAttestKeys() {
   try {
@@ -166,6 +166,14 @@ function loadAttestKeys() {
 function saveAttestKeys() {
   fs.mkdirSync(path.dirname(APP_ATTEST_STORE_PATH), { recursive: true });
   fs.writeFileSync(APP_ATTEST_STORE_PATH, JSON.stringify(Object.fromEntries(attestKeys)));
+}
+
+// Keys from development builds stop working once APP_ATTEST_ALLOW_DEVELOPMENT is turned off.
+function getUsableAttestKey(keyId) {
+  const stored = keyId && attestKeys.get(keyId);
+  if (!stored) return null;
+  if (stored.environment !== 'production' && !APP_ATTEST_ALLOW_DEVELOPMENT) return null;
+  return stored;
 }
 
 function consumeAttestChallenge(challenge) {
@@ -189,7 +197,7 @@ function verifyAttestSessionToken(token) {
   if (!safeEqual(sig, expected)) return null;
   try {
     const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
-    return data.exp > Date.now() && attestKeys.has(data.keyId) ? data : null;
+    return data.exp > Date.now() && getUsableAttestKey(data.keyId) ? data : null;
   } catch {
     return null;
   }
@@ -615,7 +623,7 @@ if (APP_ATTEST_ENABLED) {
       return res.status(400).json({ error: 'Invalid or expired challenge' });
     }
     try {
-      const { publicKey } = verifyAttestation({
+      const { publicKey, environment } = verifyAttestation({
         attestation: Buffer.from(attestation, 'base64'),
         challenge,
         keyId,
@@ -623,7 +631,7 @@ if (APP_ATTEST_ENABLED) {
         teamIdentifier: APPLE_TEAM_ID,
         allowDevelopmentEnvironment: APP_ATTEST_ALLOW_DEVELOPMENT,
       });
-      attestKeys.set(keyId, { publicKey, signCount: 0 });
+      attestKeys.set(keyId, { publicKey, signCount: 0, environment });
       saveAttestKeys();
       res.sendStatus(204);
     } catch (err) {
@@ -634,7 +642,7 @@ if (APP_ATTEST_ENABLED) {
 
   app.post('/attest/session', requireAppKeyOnly, attestLimiter, (req, res) => {
     const { keyId, assertion, challenge } = req.body || {};
-    const stored = keyId && attestKeys.get(keyId);
+    const stored = getUsableAttestKey(keyId);
     if (!stored) {
       return res.status(404).json({ error: 'Unknown key' });
     }
