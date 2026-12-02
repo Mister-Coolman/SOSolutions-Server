@@ -249,6 +249,14 @@ function escapeXml(text) {
     .replace(/'/g, '&apos;');
 }
 
+// Older app builds send "Unknown location" when location is unavailable;
+// treat that (and blanks) as no location so the intro skips it.
+function cleanLocation(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || value.toLowerCase() === 'unknown location') return null;
+  return value;
+}
+
 function getOrCreateSession(sessionId) {
   if (!sessionId) throw new Error('sessionId required');
   if (!sessions[sessionId]) {
@@ -387,6 +395,27 @@ function cleanupSessionIfEmpty(sessionId) {
     console.log(`Deleted empty session ${sessionId}`);
   }
 }
+
+// Safety net for sessions whose teardown events never arrived (app crashed,
+// callbacks lost). Sessions with no open sockets are dropped after 30 minutes
+// of inactivity; anything idle for 6 hours is dropped regardless.
+const SESSION_IDLE_MS = 30 * 60 * 1000;
+const SESSION_MAX_IDLE_MS = 6 * 60 * 60 * 1000;
+
+function sweepIdleSessions(now = Date.now()) {
+  for (const [sessionId, session] of Object.entries(sessions)) {
+    const idleMs = now - (session.lastActivityAt || 0);
+    const hasOpenSockets =
+      (session.appWs && session.appWs.readyState === WebSocket.OPEN) ||
+      Object.keys(session.streams || {}).length > 0;
+    if (idleMs > SESSION_MAX_IDLE_MS || (!hasOpenSockets && idleMs > SESSION_IDLE_MS)) {
+      delete sessions[sessionId];
+      console.log(`Swept idle session ${sessionId}`);
+    }
+  }
+}
+
+setInterval(sweepIdleSessions, 5 * 60 * 1000).unref();
 
 function scheduleTtsFileDelete(filePath, delayMs = 10 * 60 * 1000) {
   setTimeout(() => {
@@ -701,7 +730,7 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
   
       session.calleeCallSid = calleeCall.sid;
       session.callerNumber = req.body.callerNumber || null;
-      session.callerLocation = req.body.location || null;
+      session.callerLocation = cleanLocation(req.body.location);
 
       res.json({
         ok: true,
@@ -773,7 +802,8 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
     {
       participantLabel: session.calleeParticipantLabel,
       startConferenceOnEnter: true,
-      endConferenceOnExit: false,
+      // If the dispatcher hangs up, end the conference so the app leg drops too.
+      endConferenceOnExit: true,
       beep: false,
       statusCallback: `${PUBLIC_BASE_URL}/conference-events`,
       statusCallbackMethod: 'POST',
@@ -931,6 +961,12 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
       session.calleeCallSid = CallSid || session.calleeCallSid;
     }
 
+    // Track legs leaving so the session can be freed once everything is gone.
+    if (StatusCallbackEvent === 'participant-leave') {
+      if (ParticipantLabel === session.appParticipantLabel) session.appCallSid = null;
+      if (ParticipantLabel === session.calleeParticipantLabel) session.calleeCallSid = null;
+    }
+
     if (
       StatusCallbackEvent === 'participant-join' &&
       ParticipantLabel === session.calleeParticipantLabel &&
@@ -978,9 +1014,20 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
     });
   }
 
+  if (sessionId && StatusCallbackEvent === 'conference-end' && sessions[sessionId]) {
+    const session = sessions[sessionId];
+    session.appCallSid = null;
+    session.calleeCallSid = null;
+    session.conferenceSid = null;
+    session.ttsQueue = [];
+    cleanupSessionIfEmpty(sessionId);
+  }
+
   console.log(`[conf-event] ${StatusCallbackEvent} | room=${FriendlyName} | label=${ParticipantLabel} | callSid=${CallSid}`);
   res.sendStatus(200);
 });
+
+const FINAL_CALL_STATUSES = new Set(['completed', 'busy', 'no-answer', 'failed', 'canceled']);
 
 app.post('/call-status', requireTwilioSignature, (req, res) => {
   const { CallSid, CallStatus } = req.body;
@@ -998,8 +1045,15 @@ app.post('/call-status', requireTwilioSignature, (req, res) => {
     if (CallSid === session.appCallSid && CallStatus === 'completed') {
       session.appCallSid = null;
     }
-    if (CallSid === session.calleeCallSid && CallStatus === 'completed') {
+    if (CallSid === session.calleeCallSid && FINAL_CALL_STATUSES.has(CallStatus)) {
       session.calleeCallSid = null;
+      // The dispatcher's leg is gone (hung up, busy, no answer...). End the
+      // conference so the app leg isn't left connected on its own.
+      if (session.conferenceSid) {
+        client.conferences(session.conferenceSid)
+          .update({ status: 'completed' })
+          .catch(err => console.error('end conference error:', err.message));
+      }
     }
 
     cleanupSessionIfEmpty(session.sessionId);
