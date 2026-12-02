@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const WebSocket = require('ws');
 const twilio = require('twilio');
 const { DeepgramClient } = require('@deepgram/sdk');
+const { verifyAttestation, verifyAssertion } = require('node-app-attest');
 
 const app = express();
 app.set('trust proxy', 1);
@@ -38,6 +39,13 @@ const ALLOWED_DIAL_PREFIXES = (process.env.ALLOWED_DIAL_PREFIXES || '+1')
   .map((prefix) => prefix.trim())
   .filter(Boolean);
 const SKIP_TWILIO_SIGNATURE_VALIDATION = process.env.SKIP_TWILIO_SIGNATURE_VALIDATION === 'true';
+const APPLE_TEAM_ID = process.env.APPLE_TEAM_ID;
+const APP_BUNDLE_ID = process.env.APP_BUNDLE_ID;
+const APP_ATTEST_ENABLED = !!(APPLE_TEAM_ID && APP_BUNDLE_ID);
+const REQUIRE_APP_ATTEST = process.env.REQUIRE_APP_ATTEST === 'true';
+const APP_ATTEST_ALLOW_DEVELOPMENT = process.env.APP_ATTEST_ALLOW_DEVELOPMENT === 'true';
+const APP_ATTEST_STORE_PATH =
+  process.env.APP_ATTEST_STORE_PATH || path.join(__dirname, 'data', 'app-attest-keys.json');
 const PORT = process.env.PORT || 3000;
 
 const REQUIRED_ENV = {
@@ -59,6 +67,10 @@ if (missingEnv.length) {
   console.error(`Missing required env vars: ${missingEnv.join(', ')}`);
   process.exit(1);
 }
+if (REQUIRE_APP_ATTEST && !APP_ATTEST_ENABLED) {
+  console.error('REQUIRE_APP_ATTEST=true needs APPLE_TEAM_ID and APP_BUNDLE_ID');
+  process.exit(1);
+}
 
 const client = twilio(ACCOUNT_SID, AUTH_TOKEN);
 const deepgram = new DeepgramClient(DEEPGRAM_API_KEY);
@@ -71,13 +83,17 @@ function safeEqual(a, b) {
   return aBuf.length === bBuf.length && crypto.timingSafeEqual(aBuf, bBuf);
 }
 
-function hasValidAppKey(headers) {
-  return safeEqual(headers['x-app-key'], APP_API_KEY);
+// Every app request must send X-App-Key: <APP_API_KEY>. With REQUIRE_APP_ATTEST
+// it must also send Authorization: Bearer <token from POST /attest/session>.
+function isAuthorizedClient(headers) {
+  if (!safeEqual(headers['x-app-key'], APP_API_KEY)) return false;
+  if (!REQUIRE_APP_ATTEST) return true;
+  const match = /^Bearer (.+)$/.exec(headers.authorization || '');
+  return !!(match && verifyAttestSessionToken(match[1]));
 }
 
-// Routes called by the iOS app must send X-App-Key: <APP_API_KEY>.
-function requireAppKey(req, res, next) {
-  if (!hasValidAppKey(req.headers)) {
+function requireClientAuth(req, res, next) {
+  if (!isAuthorizedClient(req.headers)) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   next();
@@ -123,6 +139,80 @@ function isAllowedDialTarget(to) {
     ALLOWED_DIAL_PREFIXES.some((prefix) => to.startsWith(prefix))
   );
 }
+
+// -------------------- App Attest --------------------
+/*
+ * 1. GET  /attest/challenge                         -> { challenge } (single use, 5 min)
+ * 2. POST /attest/register { keyId, attestation, challenge }  -> stores the device key
+ * 3. POST /attest/session  { keyId, assertion, challenge }    -> { token, expiresIn }
+ * The token is an HMAC-signed bearer token checked by requireClientAuth.
+ */
+
+const ATTEST_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const ATTEST_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
+// Derived from the Twilio auth token (never shipped in the app) so tokens survive restarts.
+const attestSessionSecret = crypto.createHmac('sha256', AUTH_TOKEN).update('app-attest-session').digest();
+const attestChallenges = new Map(); // challenge -> expiresAt
+const attestKeys = loadAttestKeys(); // keyId -> { publicKey, signCount, environment }
+
+function loadAttestKeys() {
+  try {
+    return new Map(Object.entries(JSON.parse(fs.readFileSync(APP_ATTEST_STORE_PATH, 'utf8'))));
+  } catch {
+    return new Map();
+  }
+}
+
+function saveAttestKeys() {
+  fs.mkdirSync(path.dirname(APP_ATTEST_STORE_PATH), { recursive: true });
+  const tmpPath = `${APP_ATTEST_STORE_PATH}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(attestKeys)));
+  fs.renameSync(tmpPath, APP_ATTEST_STORE_PATH);
+}
+
+// Keys from development builds stop working once APP_ATTEST_ALLOW_DEVELOPMENT is turned off.
+function getUsableAttestKey(keyId) {
+  const stored = keyId && attestKeys.get(keyId);
+  if (!stored) return null;
+  if (stored.environment !== 'production' && !APP_ATTEST_ALLOW_DEVELOPMENT) return null;
+  return stored;
+}
+
+function consumeAttestChallenge(challenge) {
+  const expiresAt = attestChallenges.get(challenge);
+  attestChallenges.delete(challenge);
+  return !!expiresAt && expiresAt > Date.now();
+}
+
+function signAttestSessionToken(keyId) {
+  const payload = Buffer.from(
+    JSON.stringify({ keyId, exp: Date.now() + ATTEST_SESSION_TTL_MS })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', attestSessionSecret).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyAttestSessionToken(token) {
+  const [payload, sig] = String(token).split('.');
+  if (!payload || !sig) return null;
+  const expected = crypto.createHmac('sha256', attestSessionSecret).update(payload).digest('base64url');
+  if (!safeEqual(sig, expected)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    return data.exp > Date.now() && getUsableAttestKey(data.keyId) ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [challenge, expiresAt] of attestChallenges) {
+    if (expiresAt <= now) attestChallenges.delete(challenge);
+  }
+}, 60_000).unref();
+
+const attestLimiter = rateLimit({ windowMs: 60_000, max: 20 });
 
 // sessionId -> session state
 const sessions = Object.create(null);
@@ -318,7 +408,7 @@ wss.on('connection', (ws, req) => {
 
   // App WebSocket: ws://host/app?sessionId=...
   if (pathname === '/app') {
-    if (!hasValidAppKey(req.headers)) {
+    if (!isAuthorizedClient(req.headers)) {
       ws.close(1008, 'Unauthorized');
       return;
     }
@@ -487,7 +577,7 @@ wss.on('connection', (ws, req) => {
 
 // -------------------- Twilio Voice SDK token --------------------
 
-app.get('/token', requireAppKey, tokenLimiter, (req, res) => {
+app.get('/token', requireClientAuth, tokenLimiter, (req, res) => {
   try {
     const identity = `user_${crypto.randomUUID()}`;
     const AccessToken = twilio.jwt.AccessToken;
@@ -515,9 +605,77 @@ app.get('/token', requireAppKey, tokenLimiter, (req, res) => {
   }
 });
 
+// -------------------- App Attest endpoints --------------------
+
+const requireAppKeyOnly = (req, res, next) =>
+  safeEqual(req.headers['x-app-key'], APP_API_KEY)
+    ? next()
+    : res.status(401).json({ error: 'Unauthorized' });
+
+if (APP_ATTEST_ENABLED) {
+  app.get('/attest/challenge', requireAppKeyOnly, attestLimiter, (req, res) => {
+    const challenge = crypto.randomBytes(32).toString('base64url');
+    attestChallenges.set(challenge, Date.now() + ATTEST_CHALLENGE_TTL_MS);
+    res.json({ challenge });
+  });
+
+  app.post('/attest/register', requireAppKeyOnly, attestLimiter, (req, res) => {
+    const { keyId, attestation, challenge } = req.body || {};
+    if (!keyId || !attestation || !challenge || !consumeAttestChallenge(challenge)) {
+      return res.status(400).json({ error: 'Invalid or expired challenge' });
+    }
+    try {
+      const { publicKey, environment } = verifyAttestation({
+        attestation: Buffer.from(attestation, 'base64'),
+        challenge,
+        keyId,
+        bundleIdentifier: APP_BUNDLE_ID,
+        teamIdentifier: APPLE_TEAM_ID,
+        allowDevelopmentEnvironment: APP_ATTEST_ALLOW_DEVELOPMENT,
+      });
+      attestKeys.set(keyId, { publicKey, signCount: 0, environment });
+      saveAttestKeys();
+      res.sendStatus(204);
+    } catch (err) {
+      console.warn('App Attest attestation rejected:', err.message);
+      res.status(401).json({ error: 'Attestation failed' });
+    }
+  });
+
+  app.post('/attest/session', requireAppKeyOnly, attestLimiter, (req, res) => {
+    const { keyId, assertion, challenge } = req.body || {};
+    const stored = getUsableAttestKey(keyId);
+    if (!stored) {
+      return res.status(404).json({ error: 'Unknown key' });
+    }
+    if (!assertion || !challenge || !consumeAttestChallenge(challenge)) {
+      return res.status(400).json({ error: 'Invalid or expired challenge' });
+    }
+    try {
+      const { signCount } = verifyAssertion({
+        assertion: Buffer.from(assertion, 'base64'),
+        payload: challenge,
+        publicKey: stored.publicKey,
+        bundleIdentifier: APP_BUNDLE_ID,
+        teamIdentifier: APPLE_TEAM_ID,
+        signCount: stored.signCount,
+      });
+      stored.signCount = signCount;
+      saveAttestKeys();
+      res.json({
+        token: signAttestSessionToken(keyId),
+        expiresIn: Math.floor(ATTEST_SESSION_TTL_MS / 1000),
+      });
+    } catch (err) {
+      console.warn('App Attest assertion rejected:', err.message);
+      res.status(401).json({ error: 'Assertion failed' });
+    }
+  });
+}
+
 // -------------------- Session bootstrap --------------------
 
-app.post('/start-session', requireAppKey, dialLimiter, async (req, res) => {
+app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
     const { sessionId, to } = req.body;
     if (!sessionId || !to) {
       return res.status(400).json({ error: 'sessionId and to are required' });
@@ -852,7 +1010,7 @@ app.post('/call-status', requireTwilioSignature, (req, res) => {
 
 // -------------------- Conference participant controls --------------------
 
-app.post('/mute', requireAppKey, async (req, res) => {
+app.post('/mute', requireClientAuth, async (req, res) => {
   const { sessionId, target = 'app', muted = true } = req.body;
   const session = sessions[sessionId];
   if (!session?.conferenceSid) {
@@ -883,7 +1041,7 @@ app.post('/mute', requireAppKey, async (req, res) => {
 
 // -------------------- ElevenLabs TTS via conference announcement --------------------
 
-app.post('/speak', requireAppKey, async (req, res) => {
+app.post('/speak', requireClientAuth, async (req, res) => {
   const { sessionId, text, target = 'callee' } = req.body;
 
   if (!sessionId || !text) {
@@ -941,7 +1099,7 @@ app.post('/speak', requireAppKey, async (req, res) => {
 
 // Graceful end-of-call: speak a goodbye message with callback number to the
 // dispatcher, then signal the iOS app to disconnect once it has finished.
-app.post('/end-call', requireAppKey, async (req, res) => {
+app.post('/end-call', requireClientAuth, async (req, res) => {
   const { sessionId } = req.body;
   if (!sessionId) {
     return res.status(400).json({ error: 'sessionId required' });
@@ -1063,7 +1221,7 @@ function stripReasoningFromResponse(data) {
   return data;
 }
 
-app.post('/fireworks/chat', requireAppKey, fireworksLimiter, async (req, res) => {
+app.post('/fireworks/chat', requireClientAuth, fireworksLimiter, async (req, res) => {
   try {
     const response = await axios.post(
       'https://api.fireworks.ai/inference/v1/chat/completions',
@@ -1096,7 +1254,7 @@ app.get('/health', (req, res) => {
   });
 });
 
-app.get('/sessions/:sessionId', requireAppKey, (req, res) => {
+app.get('/sessions/:sessionId', requireClientAuth, (req, res) => {
   const session = sessions[req.params.sessionId];
   if (!session) return res.status(404).json({ error: 'Not found' });
 
