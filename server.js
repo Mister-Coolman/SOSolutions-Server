@@ -146,13 +146,12 @@ function isAllowedDialTarget(to) {
  * 2. POST /attest/register { keyId, attestation, challenge }  -> stores the device key
  * 3. POST /attest/session  { keyId, assertion, challenge }    -> { token, expiresIn }
  * The token is an HMAC-signed bearer token checked by requireClientAuth.
- * Tokens are signed with a per-process secret, so a restart forces clients to
- * request a new one with a fresh assertion (no re-attestation needed).
  */
 
 const ATTEST_CHALLENGE_TTL_MS = 5 * 60 * 1000;
 const ATTEST_SESSION_TTL_MS = 4 * 60 * 60 * 1000;
-const attestSessionSecret = crypto.randomBytes(32);
+// Derived from the Twilio auth token (never shipped in the app) so tokens survive restarts.
+const attestSessionSecret = crypto.createHmac('sha256', AUTH_TOKEN).update('app-attest-session').digest();
 const attestChallenges = new Map(); // challenge -> expiresAt
 const attestKeys = loadAttestKeys(); // keyId -> { publicKey, signCount }
 

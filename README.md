@@ -114,7 +114,7 @@ Both are kept alive with a 20-second ping/pong heartbeat; unresponsive sockets a
 
 Rollout: set `APPLE_TEAM_ID` and `APP_BUNDLE_ID` first and ship the app update. Turn on `REQUIRE_APP_ATTEST` once every user has that build. Simulators don't support App Attest, so they stop working once it's required.
 
-Device keys are stored in `APP_ATTEST_STORE_PATH`. Railway's filesystem is wiped on redeploy, so mount a volume and point this at it. If keys are lost, the app attests a new key automatically. Session tokens are signed with a per-process secret, so a restart makes the app request a new token.
+Device keys are stored in `APP_ATTEST_STORE_PATH`. Railway's filesystem is wiped on redeploy, so mount a volume and point this at it. If keys are lost, the app attests a new key automatically. Session tokens are signed with a key derived from `TWILIO_AUTH_TOKEN`, so they stay valid across restarts; rotating the auth token invalidates them.
 
 ## Running locally
 
