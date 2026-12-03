@@ -18,7 +18,7 @@ several times. They all live in `server.js`.
 | Voices | env `ELEVENLABS_VOICE_ID` (intro + replies), `ELEVENLABS_GOODBYE_VOICE_ID` (goodbye). Change the env var on Railway, not code, unless adding a new voice role. |
 | Synthesis model / request | `synthesizeToAnnounceUrl` (`model_id`) |
 | Pause before audio | `GET /tts-twiml/:file` (`<Pause>` then `<Play>`) |
-| Queue / fallback timing | `drainTtsQueue` (`fallbackMs`), `/conference-events` announcement branch (`announcement-end`/`-fail`, `pendingCallSids`) |
+| Queue / fallback timing | `drainTtsQueue` (`fallbackMs`, `abandonedLegs`/`staleLegs`), `/conference-events` announcement branch (`announcement-end`/`-fail`, `pendingCallSids`); `synthesizeToAnnounceUrl` returns `playMs`, so update it if the `<Pause>` or the mp3 format changes |
 
 ## Rules
 

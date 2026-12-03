@@ -52,7 +52,7 @@ Each scenario forks a fresh server (the `/start-session` limit is 5/min per IP) 
 - `s.twilio(route, body)` / `s.conf(sessionId, conferenceSid, event, label, callSid)` for Twilio webhooks (signature checks off)
 - `s.appSocket(sessionId)` for the app WebSocket (`register()`, `messages`)
 - `s.events()` for what the server asked Twilio/ElevenLabs to do (`calls.create`, `calls.update`, `conference.update`, `participant.update`, `participant.fetch`, `tts`)
-- `s.stub({ inConf: ['CF..:CA..'], fetchDelayMs, participantStatus, failAnnounce })` to make Twilio report a participant as joined (with a given status, default `connected`), answer slowly, or reject the next `failAnnounce` announcements
+- `s.stub({ inConf: ['CF..:CA..'], fetchDelayMs, participantStatus, failAnnounce, fallbackMs })` to make Twilio report a participant as joined (with a given status, default `connected`), answer slowly, reject the next `failAnnounce` announcements, or shorten the queue's fallback timer for items started afterwards (`0` restores it)
 
 Output: PASS/FAIL per scenario, plus `.verification/scenarios.json`.
 

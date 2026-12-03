@@ -119,9 +119,12 @@ credentials, use the scenario harness.
   dropped by `SequenceNumber`. The playing item tracks `pendingCallSids` and `startedAt`; an
   event counts only for a pending leg (a missing `CallSid` is credited to the only pending
   leg) and if not generated more than 2 s before the item started (a missing `Timestamp` is
-  accepted). The queue advances when every leg has reported. Known gap: if the 45 s fallback
-  fires while the previous item is still really playing, its late end can be credited to the
-  next item.
+  accepted). The queue advances when every leg has reported. If the 45 s fallback gives up on
+  an item, its still-pending legs go into `session.abandonedLegs`; the next item on such a
+  leg cuts the old audio off, and Twilio's end for the cut-off audio arrives late. So that
+  item ignores the first event on that leg that arrives before half its play time
+  (`playMs`: 1.5 s pause + mp3 bytes/16) has passed. If that guess is wrong, the item waits
+  for its own fallback instead of being cut off.
 - **Participant lookups:** a fetched participant is in the call only when `status` is
   `connected` (others: `queued`, `connecting`, `ringing`, `complete`, `failed`; there is no
   `left`).

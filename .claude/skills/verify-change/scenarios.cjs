@@ -430,6 +430,32 @@ const scenarios = {
     ];
   },
 
+  async 'late-end-after-fallback-is-not-credited-to-next-item'(s) {
+    s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    s.stub({ fallbackMs: 0 });
+    await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
+    await s.post('/speak', { sessionId: 's1', text: 'two' });
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    await sleep(500); // fallback gives up on the intro -> 'one' plays, cutting the intro off
+    const afterFallback = await played();
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
+    await sleep(150);
+    const afterLate = await played();
+    await sleep(800); // 'one' has had time to play
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // 'one' done
+    await sleep(150);
+    const afterOne = await played();
+    return [
+      [afterFallback === 2, `fallback moved on to 'one' (${afterFallback} announcements)`],
+      [afterLate === afterFallback, `intro's late end didn't skip 'one' (${afterFallback} -> ${afterLate})`],
+      [afterOne === afterFallback + 1, `'one''s own end plays 'two' (${afterLate} -> ${afterOne})`],
+    ];
+  },
+
   async 'lookup-counts-only-connected-participants'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
     await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
