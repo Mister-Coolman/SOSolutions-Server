@@ -51,14 +51,15 @@ dispatcher answers ──► Twilio ──POST /twiml/callee-join──► <Stre
 Twilio ══WS /media-stream (callee audio)══► server ══► Deepgram ──► "transcription" ══► app
 Twilio ──POST /conference-events──► server   (participant-join callee → intro TTS)
 iOS app ──POST /speak─────────────► server ──ElevenLabs──► MP3 ──announceUrl──► dispatcher
-iOS app ──POST /end-call──────────► server ──goodbye TTS──► announcement-end ──"call-ending"══► app
+iOS app ──POST /end-call──────────► server ──goodbye TTS──► announcement-end/-fail ──"call-ending"══► app
 ```
 
 WebSocket messages to the app (`type`):
 
 - `transcription` (`transcript`, `isFinal`, `confidence`, `role`, `callSid`)
-- `speaking` (`state`: `start`, `stop`, `error`; `error` from `announcement-fail` carries
-  `reason: announcement-failed` and the `text` that didn't play; the app doesn't use them yet)
+- `speaking` (`state`: `start`, `stop`, `error`). `error` carries `target`, plus `error` (a
+  `/speak` failure) or `reason: announcement-failed` and the `text` that didn't play (Twilio
+  `announcement-fail`); the app only clears its banner on `error` today
 - `call-status` (Twilio `CallStatus`, see Sharp edges)
 - `conference` (Twilio `StatusCallbackEvent`)
 - `server` (`event`: `registered`, `app-ws-connected`, `stream-started`; the app ignores
@@ -111,6 +112,10 @@ credentials, use the scenario harness.
   hold modify speaker announcement` (`CONFERENCE_STATUS_EVENTS`); `announcement` delivers both
   `announcement-end` and `announcement-fail`, and both must advance the TTS queue. Only the
   first participant's settings apply, so both legs send the same list.
+- **Announcement callbacks carry no announcement ID**, only the leg's `CallSid` (absent if the
+  participant already left) and a `Timestamp`. The playing item tracks `pendingCallSids` and
+  `startedAt`; an event counts only for a pending leg and if not generated before the item
+  started, and the queue advances when every leg has reported.
 - **Participant lookups:** a fetched participant is in the call only when `status` is
   `connected` (others: `queued`, `connecting`, `ringing`, `complete`, `failed`; there is no
   `left`).
@@ -131,4 +136,4 @@ credentials, use the scenario harness.
 - **Status callback names:** call `CallStatus` values are `queued`, `initiated`, `ringing`, `in-progress`,
   `completed`, `busy`, `no-answer`, `failed`, `canceled` (not "answered"). Conference events
   are `conference-start`, `participant-join`, `participant-leave`, `conference-end`,
-  `announcement-end`, ….
+  `announcement-end`, `announcement-fail`, ….
