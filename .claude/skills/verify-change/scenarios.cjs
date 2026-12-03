@@ -446,7 +446,7 @@ const scenarios = {
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
     await sleep(150);
     const afterLate = await played();
-    await sleep(1200); // 'one' (1.5 s pause + audio) has had time to play
+    await sleep(1200); // 'one' (pause + audio) has had time to play
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // 'one' done
     await sleep(150);
     const afterOne = await played();
@@ -472,6 +472,27 @@ const scenarios = {
     const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
     app.ws.close();
     return [[err && err.text === 'one', `app told 'one' failed: ${err ? err.text : 'nothing'}`]];
+  },
+
+  async 'late-end-after-fallback-and-rejected-item-is-ignored'(s) {
+    s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    s.stub({ fallbackMs: 0 });
+    for (const text of ['one', 'two', 'three']) await s.post('/speak', { sessionId: 's1', text });
+    s.stub({ failAnnounce: 1 }); // Twilio rejects 'one', so 'two' starts straight after
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    await sleep(500); // fallback gives up on the intro
+    const afterFallback = await played();
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
+    await sleep(150);
+    const afterLate = await played();
+    return [
+      [afterFallback === 2, `intro then 'two' played (${afterFallback} announcements)`],
+      [afterLate === afterFallback, `intro's late end didn't skip 'two' (${afterFallback} -> ${afterLate})`],
+    ];
   },
 
   async 'lookup-counts-only-connected-participants'(s) {

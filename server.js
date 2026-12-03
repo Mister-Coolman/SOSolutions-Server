@@ -980,6 +980,9 @@ async function drainTtsQueue(session, { caller = null } = {}) {
     console.error('drainTtsQueue announce error:', err.message);
     session.announcementPlaying = false;
     session.currentlyPlayingItem = null;
+    // Audio may still be playing on these legs (an abandoned earlier item, or this
+    // item where Twilio accepted it): keep the next item from taking its end.
+    for (const sid of [...item.staleLegs, ...Object.keys(item.legStartedAt)]) session.abandonedLegs.add(sid);
     if (item !== caller) {
       // A queued item: its request already got 200, so tell the app it was dropped.
       notifyApp(session, {
@@ -1036,9 +1039,9 @@ async function synthesizeToAnnounceUrl(text, voiceId) {
 
   return {
     announceUrl: `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`,
-    // How long Twilio takes to play it: the TwiML's 1.5 s pause plus the audio
-    // (ElevenLabs' default mp3 is 128 kbit/s, i.e. 16 bytes per ms).
-    playMs: 1500 + Math.round(audioBuffer.length / 16),
+    // How long Twilio takes to play it: the TwiML's pause (counted as 1 s, in case
+    // Twilio rounds 1.5 down) plus the audio (128 kbit/s mp3 = 16 bytes per ms).
+    playMs: 1000 + Math.round(audioBuffer.length / 16),
   };
 }
 

@@ -121,7 +121,7 @@ credentials, use the scenario harness.
   event counts only for a pending leg (a missing `CallSid` is credited to the only pending
   leg) and if not generated more than 2 s before the item started (a missing `Timestamp` is
   accepted). The queue advances when every leg has reported. The fallback timer is at least
-  45 s and at least the item's play time (`playMs`: 1.5 s pause + mp3 bytes/16, 128 kbit/s)
+  45 s and at least the item's play time (`playMs`: 1 s for the TwiML pause + mp3 bytes/16, 128 kbit/s)
   plus 15 s. If it gives up on an item anyway, its still-pending legs go into
   `session.abandonedLegs`; the next item on such a leg cuts the old audio off, and Twilio's
   end for the cut-off audio arrives late. So that item ignores the first event (with a
