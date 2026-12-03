@@ -430,7 +430,6 @@ const scenarios = {
     ];
   },
 
-  
 
   async 'lookup-counts-only-connected-participants'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
