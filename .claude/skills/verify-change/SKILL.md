@@ -66,6 +66,7 @@ For any change in call-flow behaviour:
    mkdir -p .verification
    git show origin/main:server.js > .verification/server.old.js
    SERVER=.verification/server.old.js node .claude/skills/verify-change/scenarios.cjs <name>
+   rm -rf .verification/server.old.js .verification/tmp-tts .verification/data
    node .claude/skills/verify-change/scenarios.cjs
    ```
 3. If a scenario can't express the change (real audio, Deepgram, App Attest with a real device), say so in the PR and list the manual check instead.

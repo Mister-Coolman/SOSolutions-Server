@@ -252,19 +252,20 @@ const scenarios = {
   const results = [];
   let failed = 0;
   for (const name of names) {
-    const s = await startServer();
+    let s = null;
     let checks;
     try {
+      s = await startServer();
       checks = await scenarios[name](s);
     } catch (err) {
-      checks = [[false, `threw: ${err.message}`]];
+      checks = [[false, s ? `threw: ${err.message}` : `boot failed: ${err.message.split('\n')[0]}`]];
     }
-    s.stop();
+    if (s) s.stop();
     const ok = checks.every(([pass]) => pass);
     if (!ok) failed++;
     console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`);
     for (const [pass, desc] of checks) console.log(`     ${pass ? 'ok ' : 'NOT'} ${desc}`);
-    if (!ok) console.log(s.log().split('\n').slice(-15).map((l) => `     | ${l}`).join('\n'));
+    if (!ok && s) console.log(s.log().split('\n').slice(-15).map((l) => `     | ${l}`).join('\n'));
     results.push({ name, ok, checks: checks.map(([pass, desc]) => ({ pass: !!pass, desc })) });
   }
   const outDir = path.join(REPO, '.verification');

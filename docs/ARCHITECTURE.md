@@ -56,7 +56,7 @@ iOS app ──POST /end-call──────────► server ──goodb
 
 WebSocket messages to the app (`type`):
 
-- `transcription` (`text`)
+- `transcription` (`transcript`, `isFinal`, `confidence`, `role`, `callSid`)
 - `speaking` (`state`: `start`, `stop`, `error`)
 - `call-status` (Twilio `CallStatus`, see Sharp edges)
 - `conference` (Twilio `StatusCallbackEvent`)
@@ -64,9 +64,8 @@ WebSocket messages to the app (`type`):
   `stream-started` today)
 - `call-ending` (`reason`: `not-answered`, `tts-failed`, `fallback-timeout`, or none)
 
- The app's handler
-is `handleWebSocketMessage` in the client's `SOSolutions/Chat/VoIPView.swift`; change both
-sides together.
+The app's handler is `handleWebSocketMessage` in the client's
+`SOSolutions/Chat/VoIPView.swift`; change both sides together.
 
 ## Session state that matters
 
