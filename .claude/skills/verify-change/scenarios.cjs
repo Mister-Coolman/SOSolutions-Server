@@ -1,0 +1,276 @@
+#!/usr/bin/env node
+// Call-flow scenarios for server.js with Twilio and ElevenLabs stubbed out.
+//
+//   node .claude/skills/verify-change/scenarios.cjs            # all scenarios
+//   node .claude/skills/verify-change/scenarios.cjs hangup     # names containing "hangup"
+//   SERVER=/path/to/other/server.js node .../scenarios.cjs     # e.g. compare against main
+//
+// Each scenario gets a fresh server process (the dial limit is 5/min per IP).
+// Results are written to .verification/scenarios.json. Exit code 1 on failure.
+'use strict';
+const { fork } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const net = require('net');
+
+const REPO = path.resolve(__dirname, '../../..');
+const SERVER = process.env.SERVER ? path.resolve(process.env.SERVER) : path.join(REPO, 'server.js');
+const STUB = path.join(__dirname, 'stub-services.cjs');
+const WebSocket = require(path.join(REPO, 'node_modules/ws'));
+const APP_KEY = 'test-app-key';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Ask the OS for a free port so concurrent harness runs never share one.
+const freePort = () => new Promise((resolve, reject) => {
+  const srv = net.createServer();
+  srv.once('error', reject);
+  srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
+});
+
+async function startServer() {
+  const port = await freePort();
+  const env = {
+    ...process.env,
+    PORT: String(port),
+    TWILIO_ACCOUNT_SID: 'AC_test', TWILIO_AUTH_TOKEN: 'test-token',
+    TWILIO_API_KEY: 'SK_test', TWILIO_API_SECRET: 'test-secret', TWIML_APP_SID: 'AP_test',
+    TWILIO_PHONE_NUMBER: '+15550000000', PUBLIC_BASE_URL: 'https://example.test',
+    DEEPGRAM_API_KEY: 'test', ELEVENLABS_API_KEY: 'test', ELEVENLABS_VOICE_ID: 'voice',
+    FIREWORKS_API_KEY: 'test', APP_API_KEY: APP_KEY,
+    SKIP_TWILIO_SIGNATURE_VALIDATION: 'true',
+    REQUIRE_APP_ATTEST: 'false', APPLE_TEAM_ID: '', APP_BUNDLE_ID: '',
+  };
+  const child = fork(SERVER, [], { env, cwd: REPO, execArgv: ['-r', STUB], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  let log = '';
+  child.stdout.on('data', (d) => (log += d));
+  child.stderr.on('data', (d) => (log += d));
+  let exited = false;
+  child.once('exit', () => { exited = true; });
+  const base = `http://127.0.0.1:${port}`;
+  let up = false;
+  for (let i = 0; i < 100 && !exited; i++) {
+    try { await fetch(`${base}/health`); up = true; break; } catch { await sleep(100); }
+  }
+  if (!up) {
+    child.kill();
+    throw new Error(`server did not start on port ${port}${exited ? ' (process exited)' : ''}:\n${log}`);
+  }
+
+  const json = { 'content-type': 'application/json', 'x-app-key': APP_KEY };
+  const s = {
+    base,
+    log: () => log,
+    // App-facing routes (JSON + app key).
+    post: (route, body) => fetch(base + route, { method: 'POST', headers: json, body: JSON.stringify(body) }),
+    // Twilio webhooks (form-encoded; signature checks are skipped in this harness).
+    twilio: (route, body) => fetch(base + route, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body),
+    }),
+    conf: (sessionId, conferenceSid, event, label, callSid) => s.twilio('/conference-events', {
+      ConferenceSid: conferenceSid, FriendlyName: `room_${sessionId}`, CallSid: callSid || '',
+      StatusCallbackEvent: event, ParticipantLabel: label || '',
+    }),
+    sessions: async () => (await (await fetch(`${base}/health`)).json()).sessions,
+    events: () => new Promise((r) => { child.once('message', r); child.send('events'); }),
+    stub: (msg) => child.send(msg),
+    appSocket: async (sessionId) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/app?sessionId=${sessionId}`, { headers: { 'x-app-key': APP_KEY } });
+      const messages = [];
+      ws.on('message', (m) => messages.push(JSON.parse(m)));
+      await new Promise((r, j) => { ws.on('open', r); ws.on('error', j); });
+      return { ws, messages, register: () => ws.send(JSON.stringify({ type: 'register', sessionId })) };
+    },
+    stop: () => child.kill(),
+  };
+  return s;
+}
+
+// Each scenario returns a list of [ok, description] checks.
+const scenarios = {
+  async 'boot-and-health'(s) {
+    const res = await fetch(`${s.base}/health`);
+    return [[res.status === 200, `GET /health -> ${res.status}`]];
+  },
+
+  async 'intro-omits-unknown-location'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567', location: 'Unknown location' });
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await sleep(200);
+    const intro = (await s.events()).find((e) => e[0] === 'tts');
+    return [[intro && !/located at/.test(intro[1]), `intro: ${intro && intro[1]}`]];
+  },
+
+  async 'intro-includes-real-location'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567', location: '1 Main St Albany NY' });
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await sleep(200);
+    const intro = (await s.events()).find((e) => e[0] === 'tts');
+    return [[intro && intro[1].includes('located at 1 Main St Albany NY'), `intro: ${intro && intro[1]}`]];
+  },
+
+  async 'dispatcher-hangup-ends-conference-and-frees-session'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await s.twilio('/call-status', { CallSid: 'CA_callee', CallStatus: 'completed' });
+    await sleep(100);
+    const ended = (await s.events()).some((e) => e[0] === 'conference.update' && e[1] === 'CF1' && e[2] === 'completed');
+    await s.conf('s1', 'CF1', 'participant-leave', 'callee-s1', 'CA_callee');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'conference-end');
+    const left = await s.sessions();
+    return [[ended, 'conference ended when dispatcher hung up'], [left === 0, `sessions after conference-end: ${left}`]];
+  },
+
+  async 'busy-ends-conference'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.twilio('/call-status', { CallSid: 'CA_callee', CallStatus: 'busy' });
+    await sleep(100);
+    const ended = (await s.events()).some((e) => e[0] === 'conference.update' && e[1] === 'CF1');
+    return [[ended, 'conference ended on busy']];
+  },
+
+  async 'late-leave-does-not-recreate-session'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    await s.twilio('/call-status', { CallSid: 'CA_callee', CallStatus: 'completed' });
+    await s.conf('s1', 'CF1', 'conference-end');
+    const before = await s.sessions();
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    const after = await s.sessions();
+    return [[before === 0 && after === 0, `sessions before/after late leave: ${before}/${after}`]];
+  },
+
+  async 'reply-while-ringing-rejected'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    const r = await s.post('/speak', { sessionId: 's1', text: 'I need an ambulance' });
+    return [[r.status === 409, `POST /speak while ringing -> ${r.status}`]];
+  },
+
+  async 'hangup-while-ringing-cancels-dispatcher-leg'(s) {
+    const app = await s.appSocket('s1');
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    const r = await s.post('/end-call', { sessionId: 's1' });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[2] === 'canceled');
+    const told = app.messages.some((m) => m.type === 'call-ending');
+    app.ws.close();
+    return [[r.status === 200 && canceled, 'ringing leg canceled'], [told, 'app told to hang up right away']];
+  },
+
+  async 'reply-after-answer-then-rejected-during-goodbye'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    const ok = await s.post('/speak', { sessionId: 's1', text: 'hello' });
+    await s.post('/end-call', { sessionId: 's1' });
+    const late = await s.post('/speak', { sessionId: 's1', text: 'one more thing' });
+    await sleep(100);
+    const goodbye = (await s.events()).some((e) => e[0] === 'tts' && /reach them back at \+15559876543/.test(e[1]));
+    return [
+      [ok.status === 200, `reply after answer -> ${ok.status}`],
+      [late.status === 409, `reply during goodbye -> ${late.status}`],
+      [goodbye, 'goodbye includes callback number'],
+    ];
+  },
+
+  async 'join-webhook-lag-still-plays-goodbye'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    s.stub({ inConf: ['CF1:CA_callee'] }); // joined per Twilio, webhook not delivered
+    await sleep(50);
+    const reply = await s.post('/speak', { sessionId: 's1', text: 'hello' });
+    await s.post('/end-call', { sessionId: 's1' });
+    await sleep(150);
+    const ev = await s.events();
+    const cut = ev.some((e) => e[0] === 'calls.update');
+    const goodbye = ev.some((e) => e[0] === 'tts' && /reach them back/.test(e[1]));
+    return [[reply.status === 200, `reply -> ${reply.status}`], [!cut && goodbye, `goodbye played (cut off=${cut})`]];
+  },
+
+  async 'reconnect-recovers-answered-state'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    s.stub({ inConf: ['CF1:CA_callee'] }); // webhook lost while the socket was down
+    await sleep(50);
+    const app = await s.appSocket('s1');
+    app.register();
+    await sleep(300);
+    const regs = app.messages.filter((m) => m.event === 'registered').map((m) => m.calleeJoined);
+    app.ws.close();
+    return [[regs[regs.length - 1] === true, `registered.calleeJoined sequence: ${regs.join(',')}`]];
+  },
+
+  async 'registrations-do-not-flood-twilio'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    const app = await s.appSocket('s1');
+    for (let i = 0; i < 20; i++) app.register();
+    await sleep(300);
+    const count = async () => (await s.events()).filter((e) => e[0] === 'participant.fetch').length;
+    const afterRegs = await count();
+    s.stub({ inConf: ['CF1:CA_callee'] });
+    await sleep(50);
+    await s.post('/end-call', { sessionId: 's1' });
+    await sleep(150);
+    const afterHangup = await count();
+    app.ws.close();
+    return [
+      [afterRegs === 1, `20 registrations -> ${afterRegs} Twilio lookup(s)`],
+      [afterHangup === 2, `hang-up still does its own lookup (${afterHangup} total)`],
+    ];
+  },
+
+  async 'hangup-rechecks-after-stale-lookup'(s) {
+    s.stub({ inConf: [], fetchDelayMs: 400 });
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    const app = await s.appSocket('s1');
+    app.register(); // lookup starts while ringing; will come back "not joined"
+    await sleep(50);
+    s.stub({ inConf: ['CF1:CA_callee'], fetchDelayMs: 0 }); // dispatcher answers, webhook lags
+    await sleep(20);
+    await s.post('/end-call', { sessionId: 's1' }); // while the stale lookup is in flight
+    await sleep(600);
+    const ev = await s.events();
+    const cut = ev.some((e) => e[0] === 'calls.update');
+    const goodbye = ev.some((e) => e[0] === 'tts' && /reach them back/.test(e[1]));
+    app.ws.close();
+    return [[!cut && goodbye, `cut off=${cut}, goodbye=${goodbye}`]];
+  },
+};
+
+(async () => {
+  const filters = process.argv.slice(2);
+  const names = Object.keys(scenarios).filter((n) => !filters.length || filters.some((f) => n.includes(f)));
+  const results = [];
+  let failed = 0;
+  for (const name of names) {
+    let s = null;
+    let checks;
+    try {
+      s = await startServer();
+      checks = await scenarios[name](s);
+    } catch (err) {
+      checks = [[false, s ? `threw: ${err.message}` : `boot failed: ${err.message.split('\n')[0]}`]];
+    }
+    if (s) s.stop();
+    const ok = checks.every(([pass]) => pass);
+    if (!ok) failed++;
+    console.log(`${ok ? 'PASS' : 'FAIL'} ${name}`);
+    for (const [pass, desc] of checks) console.log(`     ${pass ? 'ok ' : 'NOT'} ${desc}`);
+    if (!ok && s) console.log(s.log().split('\n').slice(-15).map((l) => `     | ${l}`).join('\n'));
+    results.push({ name, ok, checks: checks.map(([pass, desc]) => ({ pass: !!pass, desc })) });
+  }
+  const outDir = path.join(REPO, '.verification');
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(path.join(outDir, 'scenarios.json'), JSON.stringify({ server: SERVER, node: process.version, at: new Date().toISOString(), results }, null, 2));
+  console.log(`\n${names.length - failed}/${names.length} scenarios passed. Evidence: .verification/scenarios.json`);
+  process.exit(failed ? 1 : 0);
+})();

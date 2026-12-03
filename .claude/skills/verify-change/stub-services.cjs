@@ -1,0 +1,76 @@
+// Preloaded into server.js (node -r) by scenarios.cjs. Replaces the Twilio REST
+// client and the ElevenLabs HTTP call with fakes that record what the server
+// asked for, so call flows can be exercised with no real credentials or calls.
+//
+// The parent process talks to this over IPC:
+//   'events'                      -> replies with every recorded call so far
+//   { inConf: ['CF..:CA..'] }     -> participants Twilio should report as joined
+//   { fetchDelayMs: n }           -> delay participant lookups (simulate slow Twilio)
+const Module = require('module');
+
+const events = [];
+let inConference = [];
+let fetchDelayMs = 0;
+
+const originalLoad = Module._load;
+Module._load = function (request) {
+  const mod = originalLoad.apply(this, arguments);
+  if (request !== 'twilio') return mod;
+
+  const fakeTwilio = function () {
+    const calls = (sid) => ({
+      update: async (opts) => {
+        events.push(['calls.update', sid, opts.status]);
+        return {};
+      },
+    });
+    calls.create = async (opts) => {
+      events.push(['calls.create', opts.to]);
+      return { sid: 'CA_callee' };
+    };
+    return {
+      calls,
+      conferences: (conferenceSid) => ({
+        update: async (opts) => {
+          events.push(['conference.update', conferenceSid, opts.status]);
+          return {};
+        },
+        participants: (callSid) => ({
+          update: async (opts) => {
+            events.push(['participant.update', callSid, opts]);
+            return {};
+          },
+          fetch: async () => {
+            events.push(['participant.fetch', conferenceSid, callSid]);
+            // The answer is decided when the request is sent; delivery can lag.
+            const joined = inConference.includes(`${conferenceSid}:${callSid}`);
+            if (fetchDelayMs) await new Promise((r) => setTimeout(r, fetchDelayMs));
+            if (joined) return { status: 'connected' };
+            const err = new Error('not found');
+            err.status = 404;
+            throw err;
+          },
+        }),
+      }),
+    };
+  };
+  // Keep twilio.twiml, twilio.validateRequest, twilio.jwt, etc.
+  return Object.assign(fakeTwilio, mod);
+};
+
+const realFetch = global.fetch;
+global.fetch = async (url, opts) => {
+  if (String(url).includes('api.elevenlabs.io')) {
+    events.push(['tts', JSON.parse(opts.body).text]);
+    return new Response(Buffer.from('ID3-fake-mp3'), { status: 200 });
+  }
+  return realFetch(url, opts);
+};
+
+process.on('message', (msg) => {
+  if (msg === 'events') return process.send(events);
+  if (msg && typeof msg === 'object') {
+    if (Array.isArray(msg.inConf)) inConference = msg.inConf;
+    if (typeof msg.fetchDelayMs === 'number') fetchDelayMs = msg.fetchDelayMs;
+  }
+});
