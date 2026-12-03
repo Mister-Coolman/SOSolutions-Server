@@ -40,6 +40,7 @@ async function startServer() {
     FIREWORKS_API_KEY: 'test', APP_API_KEY: APP_KEY,
     SKIP_TWILIO_SIGNATURE_VALIDATION: 'true',
     REQUIRE_APP_ATTEST: 'false', APPLE_TEAM_ID: '', APP_BUNDLE_ID: '',
+    TTS_FALLBACK_MS: '', // scenarios shorten it with s.stub({ fallbackMs })
   };
   const child = fork(SERVER, [], { env, cwd: REPO, execArgv: ['-r', STUB], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let log = '';
@@ -445,7 +446,7 @@ const scenarios = {
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
     await sleep(150);
     const afterLate = await played();
-    await sleep(800); // 'one' has had time to play
+    await sleep(1200); // 'one' (1.5 s pause + audio) has had time to play
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // 'one' done
     await sleep(150);
     const afterOne = await played();
@@ -454,6 +455,23 @@ const scenarios = {
       [afterLate === afterFallback, `intro's late end didn't skip 'one' (${afterFallback} -> ${afterLate})`],
       [afterOne === afterFallback + 1, `'one''s own end plays 'two' (${afterLate} -> ${afterOne})`],
     ];
+  },
+
+  async 'fail-swallowed-after-fallback-is-still-reported'(s) {
+    s.stub({ fallbackMs: 400 }); // intro and 'one' both time out
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
+    await sleep(500); // fallback gives up on the intro -> 'one' plays
+    // 'one' really fails at once; it looks like the cut-off intro's end, so it's held back.
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee');
+    await sleep(600); // 'one''s fallback fires
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [[err && err.text === 'one', `app told 'one' failed: ${err ? err.text : 'nothing'}`]];
   },
 
   async 'lookup-counts-only-connected-participants'(s) {

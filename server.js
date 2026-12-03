@@ -923,7 +923,9 @@ async function drainTtsQueue(session, { caller = null } = {}) {
   // Legs where an earlier item, given up on by the fallback timer, may still be
   // playing: starting this item cuts it off, and its late end must not count here.
   item.staleLegs = new Set(item.targetCallSids.filter((sid) => session.abandonedLegs.has(sid)));
-  session.abandonedLegs.clear();
+  for (const sid of item.targetCallSids) session.abandonedLegs.delete(sid);
+  item.legStartedAt = {}; // CallSid -> when Twilio accepted this item for that leg
+  item.swallowedFail = false;
 
   notifyApp(session, {
     type: 'speaking',
@@ -936,15 +938,18 @@ async function drainTtsQueue(session, { caller = null } = {}) {
 
   // Fallback: if the 'announcement-end'/'-fail' events never arrive, unblock anyway.
   const wordCount = (item.text || '').split(/\s+/).length;
-  // TTS_FALLBACK_MS overrides it (test harness only).
-  const fallbackMs = Number(process.env.TTS_FALLBACK_MS) || Math.max(45000, wordCount * 150 + 7000);
+  // Never before the audio could have finished. TTS_FALLBACK_MS overrides it (test harness only).
+  const fallbackOverride = Number(process.env.TTS_FALLBACK_MS);
+  const fallbackMs = fallbackOverride > 0
+    ? fallbackOverride
+    : Math.max(45000, (item.playMs || 0) + 15000, wordCount * 150 + 7000);
   const fallbackTimer = setTimeout(() => {
     if (session.announcementPlaying && session.currentlyPlayingItem === item) {
       console.warn(`[TTS] Session ${session.sessionId}: announcement end/fail never arrived after ${fallbackMs}ms — unblocking queue`);
       session.announcementPlaying = false;
       session.currentlyPlayingItem = null;
       for (const sid of item.pendingCallSids) session.abandonedLegs.add(sid);
-      const failed = item.failedCallSids.length > 0;
+      const failed = item.failedCallSids.length > 0 || item.swallowedFail;
       if (failed) {
         notifyApp(session, {
           type: 'speaking', state: 'error', sessionId: session.sessionId,
@@ -967,6 +972,7 @@ async function drainTtsQueue(session, { caller = null } = {}) {
         .conferences(session.conferenceSid)
         .participants(callSid)
         .update({ announceUrl: item.announceUrl, announceMethod: 'GET' });
+      item.legStartedAt[callSid] = Date.now();
     }
     console.log(`[TTS] Playing for session ${session.sessionId} (fallback in ${fallbackMs}ms)`);
   } catch (err) {
@@ -1003,7 +1009,8 @@ async function enqueueTts(session, item) {
 
 async function synthesizeToAnnounceUrl(text, voiceId) {
   const elevenRes = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+    // mp3_44100_128 is the default; it's explicit because playMs below assumes 128 kbit/s.
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
     {
       method: 'POST',
       headers: {
@@ -1141,10 +1148,19 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
         playing.pendingCallSids.has(legSid) &&
         !(eventMs < playing.startedAt - 2000);
       // On a leg where the fallback gave up on an earlier item, the first event that
-      // arrives before this item could have finished playing is that earlier item's end.
-      if (forPlaying && playing.staleLegs.delete(legSid) &&
-          Date.now() < playing.startedAt + (playing.playMs || 0) / 2) {
-        forPlaying = false;
+      // arrives before this item could have finished playing is that earlier item's end
+      // (it was cut off when this item started). Only with a CallSid: a guessed leg
+      // could be the wrong one. If it was a fail, the fallback still reports it.
+      if (forPlaying && CallSid && playing.staleLegs.delete(legSid)) {
+        const legStart = playing.legStartedAt[legSid] ?? Date.now(); // update not back yet
+        if (Date.now() < legStart + (playing.playMs || 0) - 500) {
+          forPlaying = false;
+          if (StatusCallbackEvent === 'announcement-fail') playing.swallowedFail = true;
+        }
+      }
+      // An event on a leg nothing is waiting on: an abandoned announcement has ended.
+      if (!duplicate && CallSid && !(playing && playing.pendingCallSids.has(CallSid))) {
+        session.abandonedLegs.delete(CallSid);
       }
       if (!forPlaying) {
         console.log(`[TTS] Ignoring stale '${StatusCallbackEvent}' for session ${sessionId}`);
