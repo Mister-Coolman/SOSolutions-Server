@@ -279,6 +279,7 @@ function getOrCreateSession(sessionId) {
       ttsQueue: [],
       announcementPlaying: false,
       announcementSeqs: new Set(), // '<ConferenceSid>:<SequenceNumber>' of announcement callbacks seen
+      conferenceEnded: false, // set by conference-end; /start-session cancels a dial that lands after it
       abandonedLegs: new Set(), // CallSids the fallback timer gave up on (an announcement may still play)
       currentlyPlayingItem: null,
     };
@@ -807,6 +808,14 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
         statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
       });
   
+      // The app's leg can drop while the dial is in flight: its conference-end then found
+      // no leg to cancel (and may have freed the session). The callee is only dialed once
+      // the app's conference exists, so an end before this point means the app is gone.
+      if (sessions[sessionId] !== session || session.conferenceEnded) {
+        cancelCalleeLeg(calleeCall.sid);
+        return res.status(409).json({ error: 'Call already ended' });
+      }
+
       session.calleeCallSid = calleeCall.sid;
       session.callerNumber = req.body.callerNumber || null;
       session.callerLocation = cleanLocation(req.body.location);
@@ -1230,7 +1239,11 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
     });
   }
 
-  if (session && StatusCallbackEvent === 'conference-end') {
+  // Ignore an end from some other conference (a late redelivery, or a stray one).
+  const sameConference =
+    !ConferenceSid || !session?.conferenceSid || ConferenceSid === session.conferenceSid;
+  if (session && StatusCallbackEvent === 'conference-end' && sameConference) {
+    session.conferenceEnded = true;
     // The app's leg left (dropped, failed, hung up) while the dispatcher's phone was
     // still ringing. Nothing else cancels that leg, and the app may never reach us again,
     // so stop it here instead of leaving a 911 line ringing with nobody on the call.

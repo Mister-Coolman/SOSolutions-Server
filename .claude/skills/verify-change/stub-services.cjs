@@ -8,6 +8,7 @@
 //   { fetchDelayMs: n }           -> delay participant lookups (simulate slow Twilio)
 //   { participantStatus: 's' }    -> status Twilio reports for those participants (default 'connected')
 //   { failAnnounce: n }           -> reject the next n announceUrl updates (Twilio 5xx)
+//   { createDelayMs: n }          -> delay calls.create (a slow dial to the dispatcher)
 //   { fallbackMs: n }             -> fallback timer of n ms for items started from now on (0 = default)
 const Module = require('module');
 const http = require('http');
@@ -27,6 +28,7 @@ let inConference = [];
 let fetchDelayMs = 0;
 let participantStatus = 'connected';
 let failAnnounce = 0;
+let createDelayMs = 0;
 
 const originalLoad = Module._load;
 Module._load = function (request) {
@@ -41,6 +43,7 @@ Module._load = function (request) {
       },
     });
     calls.create = async (opts) => {
+      if (createDelayMs) await new Promise((r) => setTimeout(r, createDelayMs));
       events.push(['calls.create', opts.to]);
       return { sid: 'CA_callee' };
     };
@@ -97,6 +100,7 @@ process.on('message', (msg) => {
     if (typeof msg.fetchDelayMs === 'number') fetchDelayMs = msg.fetchDelayMs;
     if (typeof msg.participantStatus === 'string') participantStatus = msg.participantStatus;
     if (typeof msg.failAnnounce === 'number') failAnnounce = msg.failAnnounce;
+    if (typeof msg.createDelayMs === 'number') createDelayMs = msg.createDelayMs;
     // Shortens drainTtsQueue's fallback timer for items started from now on (0 = default).
     if (typeof msg.fallbackMs === 'number') process.env.TTS_FALLBACK_MS = msg.fallbackMs ? String(msg.fallbackMs) : '';
   }
