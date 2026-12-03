@@ -7,6 +7,7 @@
 //   { inConf: ['CF..:CA..'] }     -> participants Twilio should report as joined
 //   { fetchDelayMs: n }           -> delay participant lookups (simulate slow Twilio)
 //   { participantStatus: 's' }    -> status Twilio reports for those participants (default 'connected')
+//   { failAnnounce: n }           -> reject the next n announceUrl updates (Twilio 5xx)
 const Module = require('module');
 const http = require('http');
 
@@ -24,6 +25,7 @@ const events = [];
 let inConference = [];
 let fetchDelayMs = 0;
 let participantStatus = 'connected';
+let failAnnounce = 0;
 
 const originalLoad = Module._load;
 Module._load = function (request) {
@@ -50,6 +52,13 @@ Module._load = function (request) {
         },
         participants: (callSid) => ({
           update: async (opts) => {
+            if (opts.announceUrl && failAnnounce > 0) {
+              failAnnounce--;
+              events.push(['participant.update.failed', callSid, opts]);
+              const err = new Error('Service Unavailable');
+              err.status = 503;
+              throw err;
+            }
             events.push(['participant.update', callSid, opts]);
             return {};
           },
@@ -86,5 +95,6 @@ process.on('message', (msg) => {
     if (Array.isArray(msg.inConf)) inConference = msg.inConf;
     if (typeof msg.fetchDelayMs === 'number') fetchDelayMs = msg.fetchDelayMs;
     if (typeof msg.participantStatus === 'string') participantStatus = msg.participantStatus;
+    if (typeof msg.failAnnounce === 'number') failAnnounce = msg.failAnnounce;
   }
 });
