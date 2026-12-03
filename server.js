@@ -280,6 +280,7 @@ function getOrCreateSession(sessionId) {
       announcementPlaying: false,
       announcementSeqs: new Set(), // '<ConferenceSid>:<SequenceNumber>' of announcement callbacks seen
       conferenceEnded: false, // set by conference-end; /start-session cancels a dial that lands after it
+      dialPending: false, // /start-session's calls.create in flight: keeps the session from being freed
       abandonedLegs: new Set(), // CallSids the fallback timer gave up on (an announcement may still play)
       currentlyPlayingItem: null,
     };
@@ -453,8 +454,11 @@ function cleanupSessionIfEmpty(sessionId) {
   const hasAppCall = !!session.appCallSid;
   const hasCalleeCall = !!session.calleeCallSid;
   const hasStreams = Object.keys(session.streams || {}).length > 0;
+  // Kept while /start-session waits on calls.create, so a conference-end in that window
+  // finds the session and marks it ended (the dial is then canceled).
+  const dialPending = !!session.dialPending;
 
-  if (!hasAppWs && !hasAppCall && !hasCalleeCall && !hasStreams) {
+  if (!hasAppWs && !hasAppCall && !hasCalleeCall && !hasStreams && !dialPending) {
     delete sessions[sessionId];
     console.log(`Deleted empty session ${sessionId}`);
   }
@@ -799,14 +803,20 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
       const calleeJoinUrl =
         `${PUBLIC_BASE_URL}/twiml/callee-join?sessionId=${encodeURIComponent(sessionId)}`;
   
-      const calleeCall = await client.calls.create({
-        to,
-        from: TWILIO_PHONE_NUMBER,
-        url: calleeJoinUrl,
-        statusCallback: `${PUBLIC_BASE_URL}/call-status`,
-        statusCallbackMethod: 'POST',
-        statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
-      });
+      let calleeCall;
+      session.dialPending = true;
+      try {
+        calleeCall = await client.calls.create({
+          to,
+          from: TWILIO_PHONE_NUMBER,
+          url: calleeJoinUrl,
+          statusCallback: `${PUBLIC_BASE_URL}/call-status`,
+          statusCallbackMethod: 'POST',
+          statusCallbackEvent: ['initiated', 'ringing', 'answered', 'completed'],
+        });
+      } finally {
+        session.dialPending = false;
+      }
   
       // The app's leg can drop while the dial is in flight: its conference-end then found
       // no leg to cancel. The callee is only dialed once the app's conference exists, so an
@@ -814,6 +824,7 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
       // it frees the session, so this object still carries it.)
       if (session.conferenceEnded || sessions[sessionId]?.conferenceEnded) {
         cancelCalleeLeg(calleeCall.sid);
+        cleanupSessionIfEmpty(sessionId); // was only kept for the dial
         return res.status(409).json({ error: 'Call already ended' });
       }
       // Freed for another reason (the app's WebSocket closed before its leg's join
@@ -833,6 +844,7 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
       });
     } catch (err) {
       console.error('start-session error:', err);
+      cleanupSessionIfEmpty(sessionId); // a failed dial no longer holds the session
       res.status(500).json({ error: err.message });
     }
   });

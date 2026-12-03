@@ -242,6 +242,33 @@ const scenarios = {
     return [[r.status === 200, `POST /start-session -> ${r.status}`], [canceled, 'hang-up cancels the ringing leg']];
   },
 
+  async 'app-leave-socket-close-then-end-during-dial'(s) {
+    // Leave, then the socket closes (session would be empty), then conference-end, all
+    // while the dial is in flight: the end must still be recorded and the dial canceled.
+    const app = await s.appSocket('s1');
+    app.register();
+    await sleep(50);
+    s.stub({ createDelayMs: 300 });
+    const started = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    app.ws.close();
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'conference-end');
+    const r = await started;
+    s.stub({ createDelayMs: 0 });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee' && e[2] === 'canceled');
+    const left = await s.sessions();
+    return [
+      [r.status === 409, `POST /start-session -> ${r.status}`],
+      [canceled, 'dispatcher leg canceled'],
+      [left === 0, `sessions left: ${left}`],
+    ];
+  },
+
   async 'stale-conference-end-ignored'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
     await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');

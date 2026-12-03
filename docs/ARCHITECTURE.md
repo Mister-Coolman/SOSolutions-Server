@@ -81,6 +81,7 @@ The app's handler is `handleWebSocketMessage` in the client's
 | `ending` | `/end-call` | Caller hung up; replies are refused |
 | `ttsQueue`, `announcementPlaying`, `currentlyPlayingItem` | TTS queue | Playback serialization |
 | `announcementSeqs` | announcement callbacks | `ConferenceSid:SequenceNumber` already handled, to drop Twilio redeliveries |
+| `dialPending` | `/start-session` around `calls.create` | Keeps `cleanupSessionIfEmpty` from freeing the session mid-dial |
 | `conferenceEnded` | `conference-end` (matching `ConferenceSid`) | The app's conference is over; `/start-session` cancels a dial that returns after this |
 | `abandonedLegs` | `drainTtsQueue` fallback timer; cleared per leg by the next item on it or an event on a leg nothing waits on | CallSids whose announcement was given up on while it may still be playing |
 | `lastActivityAt` | `getOrCreateSession` | Used by the idle sweep |
@@ -114,8 +115,10 @@ credentials, use the scenario harness.
     with nobody on the call, and an app retry dials a second time. `conference-end` sets
     `conferenceEnded`; `/start-session` checks it after `calls.create` returns and cancels
     a dial that lands after the app left (409), and `/twiml/callee-join` hangs up instead
-    of starting a new conference. A freed session is *not* proof the app left (its
-    WebSocket can close before the app leg's join webhook): `/start-session` restores it.
+    of starting a new conference. `dialPending` keeps the session from being freed
+    while `calls.create` is in flight, so a `conference-end` in that window always finds it
+    (leave → socket close → end would otherwise free it first and lose the end). A freed
+    session is *not* proof the app left: `/start-session` writes to the live one.
     A `conference-end` for a different `ConferenceSid` is ignored.
   - Twilio participant lookups are deduplicated and throttled (2 s); `/end-call` passes
     `force` so it never trusts a lookup that started before it.
