@@ -6,11 +6,13 @@
 //   'events'                      -> replies with every recorded call so far
 //   { inConf: ['CF..:CA..'] }     -> participants Twilio should report as joined
 //   { fetchDelayMs: n }           -> delay participant lookups (simulate slow Twilio)
+//   { participantStatus: 's' }    -> status Twilio reports for those participants (default 'connected')
 const Module = require('module');
 
 const events = [];
 let inConference = [];
 let fetchDelayMs = 0;
+let participantStatus = 'connected';
 
 const originalLoad = Module._load;
 Module._load = function (request) {
@@ -45,7 +47,7 @@ Module._load = function (request) {
             // The answer is decided when the request is sent; delivery can lag.
             const joined = inConference.includes(`${conferenceSid}:${callSid}`);
             if (fetchDelayMs) await new Promise((r) => setTimeout(r, fetchDelayMs));
-            if (joined) return { status: 'connected' };
+            if (joined) return { status: participantStatus };
             const err = new Error('not found');
             err.status = 404;
             throw err;
@@ -72,5 +74,6 @@ process.on('message', (msg) => {
   if (msg && typeof msg === 'object') {
     if (Array.isArray(msg.inConf)) inConference = msg.inConf;
     if (typeof msg.fetchDelayMs === 'number') fetchDelayMs = msg.fetchDelayMs;
+    if (typeof msg.participantStatus === 'string') participantStatus = msg.participantStatus;
   }
 });

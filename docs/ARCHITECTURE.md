@@ -57,12 +57,14 @@ iOS app ──POST /end-call──────────► server ──goodb
 WebSocket messages to the app (`type`):
 
 - `transcription` (`transcript`, `isFinal`, `confidence`, `role`, `callSid`)
-- `speaking` (`state`: `start`, `stop`, `error`)
+- `speaking` (`state`: `start`, `stop`, `error`; `error` from `announcement-fail` carries
+  `reason: announcement-failed` and the `text` that didn't play; the app doesn't use them yet)
 - `call-status` (Twilio `CallStatus`, see Sharp edges)
 - `conference` (Twilio `StatusCallbackEvent`)
 - `server` (`event`: `registered`, `app-ws-connected`, `stream-started`; the app ignores
   `stream-started` today)
-- `call-ending` (`reason`: `not-answered`, `tts-failed`, `fallback-timeout`, or none)
+- `call-ending` (`reason`: `not-answered`, `tts-failed` (goodbye couldn't be made or played),
+  `fallback-timeout`, or none)
 
 The app's handler is `handleWebSocketMessage` in the client's
 `SOSolutions/Chat/VoIPView.swift`; change both sides together.
@@ -105,6 +107,13 @@ credentials, use the scenario harness.
     `force` so it never trusts a lookup that started before it.
 - **Announcements, not `<Say>`.** Updating the live call's TwiML kills the media stream and
   transcription. Speak only through conference announcements (README explains why).
+- **Conference status events:** `statusCallbackEvent` accepts only `start end join leave mute
+  hold modify speaker announcement` (`CONFERENCE_STATUS_EVENTS`); `announcement` delivers both
+  `announcement-end` and `announcement-fail`, and both must advance the TTS queue. Only the
+  first participant's settings apply, so both legs send the same list.
+- **Participant lookups:** a fetched participant is in the call only when `status` is
+  `connected` (others: `queued`, `connecting`, `ringing`, `complete`, `failed`; there is no
+  `left`).
 - **One announcement at a time.** A second announcement truncates the first; always go
   through `enqueueTts`. If the first item fails to play, `enqueueTts` throws so the caller
   can report it.

@@ -227,6 +227,75 @@ const scenarios = {
     ];
   },
 
+  async 'conference-events-are-valid-and-identical'(s) {
+    // Twilio accepts only these statusCallbackEvent values; only the first
+    // participant's settings apply, so both legs must ask for the same events.
+    const valid = new Set(['start', 'end', 'join', 'leave', 'mute', 'hold', 'modify', 'speaker', 'announcement']);
+    const lists = {};
+    for (const leg of ['app-join', 'callee-join']) {
+      const xml = await (await s.twilio(`/twiml/${leg}?sessionId=s1`, {})).text();
+      lists[leg] = (xml.match(/statusCallbackEvent="([^"]*)"/) || [])[1] || '';
+    }
+    const bad = Object.values(lists).flatMap((l) => l.split(' ')).filter((v) => !valid.has(v));
+    return [
+      [bad.length === 0, `only documented values (invalid: ${bad.join(', ') || 'none'})`],
+      [lists['app-join'] === lists['callee-join'], `both legs: "${lists['app-join']}" / "${lists['callee-join']}"`],
+      [/\bstart\b/.test(lists['callee-join']) && /\bend\b/.test(lists['callee-join']), 'callee leg includes start/end'],
+    ];
+  },
+
+  async 'announcement-fail-unblocks-queue-and-reports'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro starts playing
+    await sleep(150);
+    const reply = await s.post('/speak', { sessionId: 's1', text: 'hello' }); // queued behind the intro
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    const before = await played();
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee'); // intro couldn't play
+    await sleep(150);
+    const after = await played();
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error');
+    app.ws.close();
+    return [
+      [reply.status === 200, `reply queued -> ${reply.status}`],
+      [after === before + 1, `next announcement started right away (${before} -> ${after})`],
+      [err && err.reason === 'announcement-failed', `app told: ${err ? JSON.stringify({ state: err.state, reason: err.reason }) : 'nothing'}`],
+    ];
+  },
+
+  async 'goodbye-announcement-fail-still-ends-call'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done
+    await s.post('/end-call', { sessionId: 's1' }); // goodbye starts
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee'); // goodbye couldn't play
+    await sleep(150);
+    const ending = app.messages.find((m) => m.type === 'call-ending');
+    app.ws.close();
+    return [[ending && ending.reason === 'tts-failed', `call-ending: ${ending ? `reason=${ending.reason}` : 'not sent'}`]];
+  },
+
+  async 'lookup-counts-only-connected-participants'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    s.stub({ inConf: ['CF1:CA_callee'], participantStatus: 'complete' }); // Twilio reports a finished leg
+    await sleep(50);
+    const reply = await s.post('/speak', { sessionId: 's1', text: 'hello' });
+    s.stub({ participantStatus: 'connected' });
+    await sleep(2100); // past the lookup throttle
+    const again = await s.post('/speak', { sessionId: 's1', text: 'hello' });
+    return [
+      [reply.status === 409, `participant 'complete' -> ${reply.status} (expect 409)`],
+      [again.status === 200, `participant 'connected' -> ${again.status} (expect 200)`],
+    ];
+  },
+
   async 'hangup-rechecks-after-stale-lookup'(s) {
     s.stub({ inConf: [], fetchDelayMs: 400 });
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
