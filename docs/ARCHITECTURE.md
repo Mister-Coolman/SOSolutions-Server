@@ -51,18 +51,21 @@ dispatcher answers ──► Twilio ──POST /twiml/callee-join──► <Stre
 Twilio ══WS /media-stream (callee audio)══► server ══► Deepgram ──► "transcription" ══► app
 Twilio ──POST /conference-events──► server   (participant-join callee → intro TTS)
 iOS app ──POST /speak─────────────► server ──ElevenLabs──► MP3 ──announceUrl──► dispatcher
-iOS app ──POST /end-call──────────► server ──goodbye TTS──► announcement-end ──"call-ending"══► app
+iOS app ──POST /end-call──────────► server ──goodbye TTS──► announcement-end/-fail ──"call-ending"══► app
 ```
 
 WebSocket messages to the app (`type`):
 
 - `transcription` (`transcript`, `isFinal`, `confidence`, `role`, `callSid`)
-- `speaking` (`state`: `start`, `stop`, `error`)
+- `speaking` (`state`: `start`, `stop`, `error`). `error` carries `target`, plus `error` (a
+  `/speak` failure) or `reason: announcement-failed` and the `text` that didn't play (Twilio
+  `announcement-fail`); the app only clears its banner on `error` today
 - `call-status` (Twilio `CallStatus`, see Sharp edges)
 - `conference` (Twilio `StatusCallbackEvent`)
 - `server` (`event`: `registered`, `app-ws-connected`, `stream-started`; the app ignores
   `stream-started` today)
-- `call-ending` (`reason`: `not-answered`, `tts-failed`, `fallback-timeout`, or none)
+- `call-ending` (`reason`: `not-answered`, `tts-failed` (goodbye couldn't be made or played),
+  `fallback-timeout`, or none)
 
 The app's handler is `handleWebSocketMessage` in the client's
 `SOSolutions/Chat/VoIPView.swift`; change both sides together.
@@ -76,6 +79,7 @@ The app's handler is `handleWebSocketMessage` in the client's
 | `calleeJoined` | `participant-join` of `callee-<id>`, or a Twilio participant lookup | Dispatcher is actually in the conference (not just dialed) |
 | `ending` | `/end-call` | Caller hung up; replies are refused |
 | `ttsQueue`, `announcementPlaying`, `currentlyPlayingItem` | TTS queue | Playback serialization |
+| `announcementSeqs` | announcement callbacks | `ConferenceSid:SequenceNumber` already handled, to drop Twilio redeliveries |
 | `lastActivityAt` | `getOrCreateSession` | Used by the idle sweep |
 
 ## Tests and verification
@@ -105,6 +109,21 @@ credentials, use the scenario harness.
     `force` so it never trusts a lookup that started before it.
 - **Announcements, not `<Say>`.** Updating the live call's TwiML kills the media stream and
   transcription. Speak only through conference announcements (README explains why).
+- **Conference status events:** `statusCallbackEvent` accepts only `start end join leave mute
+  hold modify speaker announcement` (`CONFERENCE_STATUS_EVENTS`); `announcement` delivers both
+  `announcement-end` and `announcement-fail`, and both must advance the TTS queue. Only the
+  first participant's settings apply, so both legs send the same list.
+- **Announcement callbacks carry no announcement ID**, only the leg's `CallSid` (absent if the
+  participant already left), a `Timestamp` and a `SequenceNumber`. Exact redeliveries are
+  dropped by `SequenceNumber`. The playing item tracks `pendingCallSids` and `startedAt`; an
+  event counts only for a pending leg (a missing `CallSid` is credited to the only pending
+  leg) and if not generated more than 2 s before the item started (a missing `Timestamp` is
+  accepted). The queue advances when every leg has reported. Known gap: if the 45 s fallback
+  fires while the previous item is still really playing, its late end can be credited to the
+  next item.
+- **Participant lookups:** a fetched participant is in the call only when `status` is
+  `connected` (others: `queued`, `connecting`, `ringing`, `complete`, `failed`; there is no
+  `left`).
 - **One announcement at a time.** A second announcement truncates the first; always go
   through `enqueueTts`. If the first item fails to play, `enqueueTts` throws so the caller
   can report it.
@@ -122,4 +141,4 @@ credentials, use the scenario harness.
 - **Status callback names:** call `CallStatus` values are `queued`, `initiated`, `ringing`, `in-progress`,
   `completed`, `busy`, `no-answer`, `failed`, `canceled` (not "answered"). Conference events
   are `conference-start`, `participant-join`, `participant-leave`, `conference-end`,
-  `announcement-end`, ….
+  `announcement-end`, `announcement-fail`, ….

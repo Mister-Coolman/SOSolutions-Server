@@ -6,7 +6,7 @@ description: Change what the dispatcher hears - the intro, the goodbye, reply pl
 # Change what the dispatcher hears
 
 History: intro text and contents (callback number moved from intro to goodbye), voice IDs,
-the queue (`announcement-end`, fallback timer) and the pre-play pause have each changed
+the queue (`announcement-end`/`-fail`, fallback timer) and the pre-play pause have each changed
 several times. They all live in `server.js`.
 
 ## Where things are
@@ -18,7 +18,7 @@ several times. They all live in `server.js`.
 | Voices | env `ELEVENLABS_VOICE_ID` (intro + replies), `ELEVENLABS_GOODBYE_VOICE_ID` (goodbye). Change the env var on Railway, not code, unless adding a new voice role. |
 | Synthesis model / request | `synthesizeToAnnounceUrl` (`model_id`) |
 | Pause before audio | `GET /tts-twiml/:file` (`<Pause>` then `<Play>`) |
-| Queue / fallback timing | `drainTtsQueue` (`fallbackMs`), `/conference-events` `announcement-end` branch |
+| Queue / fallback timing | `drainTtsQueue` (`fallbackMs`), `/conference-events` announcement branch (`announcement-end`/`-fail`, `pendingCallSids`) |
 
 ## Rules
 

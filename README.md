@@ -60,7 +60,9 @@ The server serializes them:
 
 - Audio is generated **before** the item is enqueued, so there's no synthesis delay at play time.
 - `drainTtsQueue()` plays one item and sets `announcementPlaying`.
-- Twilio's `announcement-end` conference event releases the lock and advances the queue.
+- Twilio's `announcement-end` (played) or `announcement-fail` (couldn't play) conference event,
+  once from every leg the item was sent to, releases the lock and advances the queue. A failure
+  is reported to the app; a failed goodbye still ends the call.
 - If that event never arrives, a fallback timer (`max(45s, words × 150ms + 7s)`) unblocks the
   queue anyway, so a dropped webhook can't wedge a call permanently.
 - `/end-call` clears anything pending — once the user is leaving, only the goodbye matters —

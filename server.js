@@ -278,6 +278,7 @@ function getOrCreateSession(sessionId) {
       ending: false,       // caller hung up; goodbye in progress
       ttsQueue: [],
       announcementPlaying: false,
+      announcementSeqs: new Set(), // '<ConferenceSid>:<SequenceNumber>' of announcement callbacks seen
       currentlyPlayingItem: null,
     };
   }
@@ -326,7 +327,8 @@ function startCalleeLookup(session) {
       if (session.conferenceSid !== conferenceSid || session.calleeCallSid !== calleeCallSid) {
         return session.calleeJoined;
       }
-      if (participant && participant.status !== 'left') {
+      // Participant status: queued, connecting, ringing, connected, complete, failed.
+      if (participant && participant.status === 'connected') {
         session.calleeJoined = true;
         return true;
       }
@@ -822,6 +824,11 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
 
 // -------------------- TwiML endpoints --------------------
 
+// Twilio accepts only these values ('announcement' delivers both
+// 'announcement-end' and 'announcement-fail'). Both legs send the same list:
+// only the first participant's statusCallback settings take effect.
+const CONFERENCE_STATUS_EVENTS = 'start end join leave mute hold modify speaker announcement';
+
 // App joins the conference as a live participant.
 // No media stream here, so the app user's own voice is not transcribed.
 app.post('/twiml/app-join', requireTwilioSignature, (req, res) => {
@@ -846,7 +853,7 @@ app.post('/twiml/app-join', requireTwilioSignature, (req, res) => {
         waitUrl: '',
         statusCallback: `${PUBLIC_BASE_URL}/conference-events`,
         statusCallbackMethod: 'POST',
-        statusCallbackEvent: 'start end join leave mute hold modify speaker announcement announcement-end',
+        statusCallbackEvent: CONFERENCE_STATUS_EVENTS,
       },
       session.roomName
     );
@@ -883,7 +890,7 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
       beep: false,
       statusCallback: `${PUBLIC_BASE_URL}/conference-events`,
       statusCallbackMethod: 'POST',
-      statusCallbackEvent: 'join leave mute hold modify speaker announcement announcement-end',
+      statusCallbackEvent: CONFERENCE_STATUS_EVENTS,
     },
     session.roomName
   );
@@ -895,7 +902,7 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
  * Each queue item: { announceUrl, targetCallSids, text, target }
  * Audio is generated eagerly (before enqueue) so there's no delay when dequeued.
  * drainTtsQueue fires the next item only when the previous announcement finishes
- * (Twilio sends the 'announcement' conference event on completion).
+ * (Twilio sends 'announcement-end', or 'announcement-fail', for each target leg).
  */
 
 async function drainTtsQueue(session) {
@@ -905,6 +912,11 @@ async function drainTtsQueue(session) {
   const item = session.ttsQueue.shift();
   session.announcementPlaying = true;
   session.currentlyPlayingItem = item;
+  // Twilio sends one announcement-end/-fail per target leg, with no ID for the
+  // announcement: track which legs are still playing and when this item started.
+  item.startedAt = Date.now();
+  item.pendingCallSids = new Set(item.targetCallSids);
+  item.failedCallSids = [];
 
   notifyApp(session, {
     type: 'speaking',
@@ -915,16 +927,23 @@ async function drainTtsQueue(session) {
     ts: nowIso(),
   });
 
-  // Fallback: if the 'announcement-end' event never arrives, unblock anyway.
+  // Fallback: if the 'announcement-end'/'-fail' events never arrive, unblock anyway.
   const wordCount = (item.text || '').split(/\s+/).length;
   const fallbackMs = Math.max(45000, wordCount * 150 + 7000);
   const fallbackTimer = setTimeout(() => {
     if (session.announcementPlaying && session.currentlyPlayingItem === item) {
-      console.warn(`[TTS] Session ${session.sessionId}: 'announcement-end' event never arrived after ${fallbackMs}ms — unblocking queue`);
+      console.warn(`[TTS] Session ${session.sessionId}: announcement end/fail never arrived after ${fallbackMs}ms — unblocking queue`);
       session.announcementPlaying = false;
       session.currentlyPlayingItem = null;
+      const failed = item.failedCallSids.length > 0;
+      if (failed) {
+        notifyApp(session, {
+          type: 'speaking', state: 'error', sessionId: session.sessionId,
+          target: item.target || 'callee', text: item.text || '', reason: 'announcement-failed', ts: nowIso(),
+        });
+      }
       if (item.endCallAfter) {
-        notifyApp(session, { type: 'call-ending', sessionId: session.sessionId, ts: nowIso(), reason: 'fallback-timeout' });
+        notifyApp(session, { type: 'call-ending', sessionId: session.sessionId, ts: nowIso(), reason: failed ? 'tts-failed' : 'fallback-timeout' });
       } else if (session.ttsQueue.length > 0) {
         drainTtsQueue(session).catch(e => console.error('drainTtsQueue fallback retry:', e.message));
       } else {
@@ -1075,17 +1094,63 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
       );
     }
 
-    // Twilio fires 'announcement-end' when audio finishes playing — advance queue,
-    // signal end-of-call if this was the goodbye message, or clear the indicator.
-    if (StatusCallbackEvent === 'announcement-end') {
-      console.log(`[TTS] 'announcement-end' event received for session ${sessionId} — unblocking queue (depth: ${session.ttsQueue.length})`);
+    // Twilio fires 'announcement-end' when audio finishes playing, or
+    // 'announcement-fail' when it couldn't play it, once per target leg. When
+    // every leg of the playing item has reported, advance the queue, signal
+    // end-of-call if this was the goodbye message, or clear the indicator.
+    if (StatusCallbackEvent === 'announcement-end' || StatusCallbackEvent === 'announcement-fail') {
+      const playing = session.currentlyPlayingItem;
+      const eventMs = Date.parse(req.body.Timestamp || '');
+      // Twilio redelivers a callback with the same SequenceNumber: drop exact duplicates.
+      // SequenceNumber counts per conference, so key it by ConferenceSid.
+      const seq = req.body.SequenceNumber ? `${ConferenceSid}:${req.body.SequenceNumber}` : null;
+      const duplicate = !!seq && session.announcementSeqs.has(seq);
+      if (seq) session.announcementSeqs.add(seq);
+      // Ignore events that can't be for the playing item: nothing playing, a leg
+      // it isn't waiting on, or generated before it started (a late or duplicate
+      // callback for an earlier item; 2 s slack for clock skew).
+      // CallSid is only sent while the participant is still in the conference.
+      const legSid = CallSid || (playing?.pendingCallSids.size === 1 ? [...playing.pendingCallSids][0] : null);
+      const forPlaying = !duplicate && playing &&
+        playing.pendingCallSids.has(legSid) &&
+        !(eventMs < playing.startedAt - 2000);
+      if (!forPlaying) {
+        console.log(`[TTS] Ignoring stale '${StatusCallbackEvent}' for session ${sessionId}`);
+      } else {
+        playing.pendingCallSids.delete(legSid);
+        if (StatusCallbackEvent === 'announcement-fail') playing.failedCallSids.push(legSid);
+      }
+    }
+    if (
+      (StatusCallbackEvent === 'announcement-end' || StatusCallbackEvent === 'announcement-fail') &&
+      session.currentlyPlayingItem?.pendingCallSids.size === 0
+    ) {
       const finished = session.currentlyPlayingItem;
+      const failed = finished.failedCallSids.length > 0;
+      console.log(`[TTS] Announcement ${failed ? 'failed' : 'finished'} for session ${sessionId} — unblocking queue (depth: ${session.ttsQueue.length})`);
       session.currentlyPlayingItem = null;
       session.announcementPlaying = false;
 
-      if (finished?.endCallAfter) {
-        console.log(`[TTS] Goodbye message finished for session ${sessionId} — notifying app to disconnect`);
-        notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso() });
+      if (failed) {
+        notifyApp(session, {
+          type: 'speaking',
+          state: 'error',
+          sessionId,
+          target: finished.target || 'callee',
+          text: finished.text || '',
+          reason: 'announcement-failed',
+          ts: nowIso(),
+        });
+      }
+
+      if (finished.endCallAfter) {
+        console.log(`[TTS] Goodbye message ${failed ? 'failed' : 'finished'} for session ${sessionId} — notifying app to disconnect`);
+        notifyApp(session, {
+          type: 'call-ending',
+          sessionId,
+          ts: nowIso(),
+          ...(failed ? { reason: 'tts-failed' } : {}),
+        });
       } else if (session.ttsQueue.length > 0) {
         drainTtsQueue(session).catch(err =>
           console.error('drainTtsQueue (announcement) error:', err.message)

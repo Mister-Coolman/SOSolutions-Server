@@ -227,6 +227,160 @@ const scenarios = {
     ];
   },
 
+  async 'conference-events-are-valid-and-identical'(s) {
+    // Twilio accepts only these statusCallbackEvent values; only the first
+    // participant's settings apply, so both legs must ask for the same events.
+    const valid = new Set(['start', 'end', 'join', 'leave', 'mute', 'hold', 'modify', 'speaker', 'announcement']);
+    const lists = {};
+    for (const leg of ['app-join', 'callee-join']) {
+      const xml = await (await s.twilio(`/twiml/${leg}?sessionId=s1`, {})).text();
+      lists[leg] = (xml.match(/statusCallbackEvent="([^"]*)"/) || [])[1] || '';
+    }
+    const bad = Object.values(lists).flatMap((l) => l.split(' ')).filter((v) => !valid.has(v));
+    return [
+      [bad.length === 0, `only documented values (invalid: ${bad.join(', ') || 'none'})`],
+      [lists['app-join'] === lists['callee-join'], `both legs: "${lists['app-join']}" / "${lists['callee-join']}"`],
+      [/\bstart\b/.test(lists['callee-join']) && /\bend\b/.test(lists['callee-join']), 'callee leg includes start/end'],
+    ];
+  },
+
+  async 'announcement-fail-unblocks-queue-and-reports'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro starts playing
+    await sleep(150);
+    const reply = await s.post('/speak', { sessionId: 's1', text: 'hello' }); // queued behind the intro
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    const before = await played();
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee'); // intro couldn't play
+    await sleep(150);
+    const after = await played();
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error');
+    app.ws.close();
+    return [
+      [reply.status === 200, `reply queued -> ${reply.status}`],
+      [after === before + 1, `next announcement started right away (${before} -> ${after})`],
+      [err && err.reason === 'announcement-failed', `app told: ${err ? JSON.stringify({ state: err.state, reason: err.reason }) : 'nothing'}`],
+    ];
+  },
+
+  async 'goodbye-announcement-fail-still-ends-call'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done
+    await s.post('/end-call', { sessionId: 's1' }); // goodbye starts
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee'); // goodbye couldn't play
+    await sleep(150);
+    const ending = app.messages.find((m) => m.type === 'call-ending');
+    app.ws.close();
+    return [[ending && ending.reason === 'tts-failed', `call-ending: ${ending ? `reason=${ending.reason}` : 'not sent'}`]];
+  },
+
+  async 'stale-announcement-event-is-ignored'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    await s.post('/speak', { sessionId: 's1', text: 'one' });
+    await s.post('/speak', { sessionId: 's1', text: 'two' });
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done -> 'one' plays
+    await sleep(150);
+    const afterIntro = await played();
+    // A late duplicate for the intro, generated a minute ago, arrives while 'one' plays.
+    await s.twilio('/conference-events', {
+      ConferenceSid: 'CF1', FriendlyName: 'room_s1', CallSid: 'CA_callee', ParticipantLabel: 'callee-s1',
+      StatusCallbackEvent: 'announcement-fail', Timestamp: new Date(Date.now() - 60000).toUTCString(),
+    });
+    await sleep(150);
+    const afterStale = await played();
+    const errored = app.messages.some((m) => m.type === 'speaking' && m.state === 'error');
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // 'one' done -> 'two' plays
+    await sleep(150);
+    const afterOne = await played();
+    app.ws.close();
+    return [
+      [afterStale === afterIntro, `stale event didn't skip ahead (${afterIntro} -> ${afterStale})`],
+      [!errored, 'no error reported for the stale event'],
+      [afterOne === afterIntro + 1, `real end still advances (${afterStale} -> ${afterOne})`],
+    ];
+  },
+
+  async 'duplicate-announcement-callback-is-ignored'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    await s.post('/speak', { sessionId: 's1', text: 'one' });
+    await s.post('/speak', { sessionId: 's1', text: 'two' });
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    // Twilio delivers the intro's end twice (same SequenceNumber, current Timestamp).
+    const introEnd = {
+      ConferenceSid: 'CF1', FriendlyName: 'room_s1', CallSid: 'CA_callee', ParticipantLabel: 'callee-s1',
+      StatusCallbackEvent: 'announcement-fail', SequenceNumber: '7', Timestamp: new Date().toUTCString(),
+    };
+    await s.twilio('/conference-events', introEnd); // intro failed -> 'one' plays
+    await sleep(150);
+    const afterIntro = await played();
+    await s.twilio('/conference-events', introEnd); // duplicate while 'one' plays
+    await sleep(150);
+    const afterDup = await played();
+    const errors = app.messages.filter((m) => m.type === 'speaking' && m.state === 'error').length;
+    app.ws.close();
+    return [
+      [afterDup === afterIntro, `duplicate didn't skip 'one' (${afterIntro} -> ${afterDup})`],
+      [errors === 1, `one error reported, not two (${errors})`],
+    ];
+  },
+
+  async 'both-target-waits-for-every-leg'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done
+    const both = await s.post('/speak', { sessionId: 's1', text: 'both', target: 'both' });
+    await s.post('/speak', { sessionId: 's1', text: 'next' }); // queued
+    await sleep(150);
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    const start = await played();
+    await s.conf('s1', 'CF1', 'announcement-end', 'app-s1', 'CA_app'); // app leg done first
+    await sleep(150);
+    const afterApp = await played();
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee');
+    await sleep(150);
+    const afterCallee = await played();
+    return [
+      [both.status === 200, `both -> ${both.status}`],
+      [afterApp === start, `one leg done: queue waits (${start} -> ${afterApp})`],
+      [afterCallee === start + 1, `all legs done: next plays (${afterApp} -> ${afterCallee})`],
+    ];
+  },
+
+  async 'lookup-counts-only-connected-participants'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    s.stub({ inConf: ['CF1:CA_callee'], participantStatus: 'complete' }); // Twilio reports a finished leg
+    await sleep(50);
+    const reply = await s.post('/speak', { sessionId: 's1', text: 'hello' });
+    const fetched = (await s.events()).some((e) => e[0] === 'participant.fetch' && e[2] === 'CA_callee');
+    s.stub({ participantStatus: 'connected' });
+    await sleep(2100); // past the lookup throttle
+    const again = await s.post('/speak', { sessionId: 's1', text: 'hello' });
+    return [
+      [fetched, 'Twilio was asked about the participant'],
+      [reply.status === 409, `participant 'complete' -> ${reply.status} (expect 409)`],
+      [again.status === 200, `participant 'connected' -> ${again.status} (expect 200)`],
+    ];
+  },
+
   async 'hangup-rechecks-after-stale-lookup'(s) {
     s.stub({ inConf: [], fetchDelayMs: 400 });
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
