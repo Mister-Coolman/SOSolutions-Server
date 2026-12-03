@@ -81,6 +81,7 @@ The app's handler is `handleWebSocketMessage` in the client's
 | `ending` | `/end-call` | Caller hung up; replies are refused |
 | `ttsQueue`, `announcementPlaying`, `currentlyPlayingItem` | TTS queue | Playback serialization |
 | `announcementSeqs` | announcement callbacks | `ConferenceSid:SequenceNumber` already handled, to drop Twilio redeliveries |
+| `conferenceEnded` | `conference-end` (matching `ConferenceSid`) | The app's conference is over; `/start-session` cancels a dial that returns after this |
 | `abandonedLegs` | `drainTtsQueue` fallback timer; cleared per leg by the next item on it or an event on a leg nothing waits on | CallSids whose announcement was given up on while it may still be playing |
 | `lastActivityAt` | `getOrCreateSession` | Used by the idle sweep |
 
