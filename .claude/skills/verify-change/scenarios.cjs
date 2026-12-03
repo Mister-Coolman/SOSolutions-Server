@@ -165,6 +165,142 @@ const scenarios = {
     return [[r.status === 200 && canceled, 'ringing leg canceled'], [told, 'app told to hang up right away']];
   },
 
+  async 'app-drop-while-ringing-cancels-dispatcher-leg'(s) {
+    // The app's leg disconnects (network drop, failure) before the dispatcher answers,
+    // with no /end-call: the conference ends, and the ringing leg must not be left behind.
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'conference-end');
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee' && e[2] === 'canceled');
+    return [[canceled, 'ringing dispatcher leg canceled when the conference ended']];
+  },
+
+  async 'app-drop-during-dial-cancels-dispatcher-leg'(s) {
+    // The app's leg drops while calls.create for the dispatcher is still in flight.
+    s.stub({ createDelayMs: 300 });
+    const started = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'conference-end');
+    const r = await started;
+    s.stub({ createDelayMs: 0 });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee' && e[2] === 'canceled');
+    const left = await s.sessions();
+    return [
+      [canceled, 'dispatcher leg dialed after the app left is canceled'],
+      [r.status === 409, `POST /start-session -> ${r.status}`],
+      [left === 0, `sessions left: ${left}`],
+    ];
+  },
+
+  async 'app-socket-close-during-dial-keeps-call'(s) {
+    // The app's WebSocket drops during the dial, before its leg's join webhook: the session
+    // is freed as empty, but the call is live and must not be canceled.
+    const app = await s.appSocket('s1');
+    app.register();
+    await sleep(50);
+    s.stub({ createDelayMs: 300 });
+    const started = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    app.ws.close();
+    const r = await started;
+    s.stub({ createDelayMs: 0 });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee');
+    const left = await s.sessions();
+    return [
+      [r.status === 200, `POST /start-session -> ${r.status}`],
+      [!canceled, 'dispatcher leg not canceled'],
+      [left === 1, `session kept: ${left}`],
+    ];
+  },
+
+  async 'session-recreated-during-dial-keeps-dispatcher-leg'(s) {
+    // The app's socket closes (session freed), then its leg's late join recreates the
+    // session, all while the dial is in flight: the dial must land on the live session,
+    // so a hang-up can still cancel the ringing leg.
+    const app = await s.appSocket('s1');
+    app.register();
+    await sleep(50);
+    s.stub({ createDelayMs: 300 });
+    const started = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    app.ws.close();
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    const r = await started;
+    s.stub({ createDelayMs: 0 });
+    await s.post('/end-call', { sessionId: 's1' });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee' && e[2] === 'canceled');
+    return [[r.status === 200, `POST /start-session -> ${r.status}`], [canceled, 'hang-up cancels the ringing leg']];
+  },
+
+  async 'app-leave-socket-close-then-end-during-dial'(s) {
+    // Leave, then the socket closes (session would be empty), then conference-end, all
+    // while the dial is in flight: the end must still be recorded and the dial canceled.
+    const app = await s.appSocket('s1');
+    app.register();
+    await sleep(50);
+    s.stub({ createDelayMs: 300 });
+    const started = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    app.ws.close();
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'conference-end');
+    const r = await started;
+    s.stub({ createDelayMs: 0 });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee' && e[2] === 'canceled');
+    const left = await s.sessions();
+    return [
+      [r.status === 409, `POST /start-session -> ${r.status}`],
+      [canceled, 'dispatcher leg canceled'],
+      [left === 0, `sessions left: ${left}`],
+    ];
+  },
+
+  async 'duplicate-start-session-dials-once'(s) {
+    s.stub({ createDelayMs: 200 });
+    const first = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    const second = await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const r1 = await first;
+    s.stub({ createDelayMs: 0 });
+    const dials = (await s.events()).filter((e) => e[0] === 'calls.create').length;
+    return [[r1.status === 200 && second.status === 409, `statuses ${r1.status}/${second.status}`], [dials === 1, `dials: ${dials}`]];
+  },
+
+  async 'stale-conference-end-ignored'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF_OTHER', 'conference-end');
+    await sleep(150);
+    const touched = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee');
+    return [[!touched, 'end of another conference leaves the ringing leg alone']];
+  },
+
+  async 'conference-end-after-answer-does-not-cancel'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'conference-end');
+    await sleep(150);
+    const touched = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee');
+    return [[!touched, 'answered leg left to endConferenceOnExit']];
+  },
+
   async 'reply-after-answer-then-rejected-during-goodbye'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
     await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
