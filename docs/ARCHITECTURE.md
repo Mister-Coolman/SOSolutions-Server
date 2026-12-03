@@ -107,6 +107,10 @@ credentials, use the scenario harness.
     (use `sessions[id]`, not `getOrCreateSession`).
   - "Dialed" is not "joined": `calleeCallSid` exists while the phone is still ringing. Use
     `calleeJoined` / `isCalleeInConference`, never the SID alone.
+  - A ringing dispatcher leg is outside the conference, so ending the conference doesn't
+    stop it. `cancelCalleeLeg` runs from `/end-call` and from `conference-end` (app leg
+    dropped before an answer, no `/end-call` coming); otherwise the phone keeps ringing
+    with nobody on the call, and an app retry dials a second time.
   - Twilio participant lookups are deduplicated and throttled (2 s); `/end-call` passes
     `force` so it never trusts a lookup that started before it.
 - **Announcements, not `<Say>`.** Updating the live call's TwiML kills the media stream and

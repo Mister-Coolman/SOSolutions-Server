@@ -1231,6 +1231,12 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
   }
 
   if (session && StatusCallbackEvent === 'conference-end') {
+    // The app's leg left (dropped, failed, hung up) while the dispatcher's phone was
+    // still ringing. Nothing else cancels that leg, and the app may never reach us again,
+    // so stop it here instead of leaving a 911 line ringing with nobody on the call.
+    if (session.calleeCallSid && !session.calleeJoined) {
+      cancelCalleeLeg(session.calleeCallSid);
+    }
     session.appCallSid = null;
     session.calleeJoined = false;
     session.calleeCallSid = null;
@@ -1242,6 +1248,13 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
   console.log(`[conf-event] ${StatusCallbackEvent} | room=${FriendlyName} | label=${ParticipantLabel} | callSid=${CallSid}`);
   res.sendStatus(200);
 });
+
+// 'canceled' only works while ringing; if they answered in the meantime, end it.
+function cancelCalleeLeg(calleeSid) {
+  client.calls(calleeSid).update({ status: 'canceled' })
+    .catch(() => client.calls(calleeSid).update({ status: 'completed' }))
+    .catch(err => console.error('cancel ringing leg error:', err.message));
+}
 
 const FINAL_CALL_STATUSES = new Set(['completed', 'busy', 'no-answer', 'failed', 'canceled']);
 
@@ -1398,13 +1411,7 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
   // tell the app to hang up now.
   const calleeInConference = await isCalleeInConference(session, { force: true });
   if (!calleeInConference) {
-    if (session.calleeCallSid) {
-      const calleeSid = session.calleeCallSid;
-      // 'canceled' only works while ringing; if they answered in the meantime, end it.
-      client.calls(calleeSid).update({ status: 'canceled' })
-        .catch(() => client.calls(calleeSid).update({ status: 'completed' }))
-        .catch(err => console.error('cancel ringing leg error:', err.message));
-    }
+    if (session.calleeCallSid) cancelCalleeLeg(session.calleeCallSid);
     notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso(), reason: 'not-answered' });
     return res.json({ ok: true, skipped: 'not-answered' });
   }

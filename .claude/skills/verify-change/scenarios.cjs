@@ -165,6 +165,30 @@ const scenarios = {
     return [[r.status === 200 && canceled, 'ringing leg canceled'], [told, 'app told to hang up right away']];
   },
 
+  async 'app-drop-while-ringing-cancels-dispatcher-leg'(s) {
+    // The app's leg disconnects (network drop, failure) before the dispatcher answers,
+    // with no /end-call: the conference ends, and the ringing leg must not be left behind.
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'conference-end');
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee' && e[2] === 'canceled');
+    return [[canceled, 'ringing dispatcher leg canceled when the conference ended']];
+  },
+
+  async 'conference-end-after-answer-does-not-cancel'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await s.conf('s1', 'CF1', 'participant-leave', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'conference-end');
+    await sleep(150);
+    const touched = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee');
+    return [[!touched, 'answered leg left to endConferenceOnExit']];
+  },
+
   async 'reply-after-answer-then-rejected-during-goodbye'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
     await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
