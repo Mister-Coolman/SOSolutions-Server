@@ -803,6 +803,11 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
       const calleeJoinUrl =
         `${PUBLIC_BASE_URL}/twiml/callee-join?sessionId=${encodeURIComponent(sessionId)}`;
   
+      // One dispatcher leg per call: a duplicate request would ring them twice, and the
+      // first leg would never be canceled.
+      if (session.dialPending || session.calleeCallSid) {
+        return res.status(409).json({ error: 'Already dialing' });
+      }
       let calleeCall;
       session.dialPending = true;
       try {

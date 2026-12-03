@@ -118,7 +118,9 @@ credentials, use the scenario harness.
     of starting a new conference. `dialPending` keeps the session from being freed
     while `calls.create` is in flight, so a `conference-end` in that window always finds it
     (leave → socket close → end would otherwise free it first and lose the end). A freed
-    session is *not* proof the app left: `/start-session` writes to the live one.
+    session is *not* proof the app left: `/start-session` writes to the live one. A second
+    `/start-session` for the same call gets 409. If `conference-end` is lost entirely, a
+    dial that lands after the app left rings until Twilio's dial timeout.
     A `conference-end` for a different `ConferenceSid` is ignored.
   - Twilio participant lookups are deduplicated and throttled (2 s); `/end-call` passes
     `force` so it never trusts a lookup that started before it.

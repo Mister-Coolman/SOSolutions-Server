@@ -269,6 +269,17 @@ const scenarios = {
     ];
   },
 
+  async 'duplicate-start-session-dials-once'(s) {
+    s.stub({ createDelayMs: 200 });
+    const first = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    const second = await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const r1 = await first;
+    s.stub({ createDelayMs: 0 });
+    const dials = (await s.events()).filter((e) => e[0] === 'calls.create').length;
+    return [[r1.status === 200 && second.status === 409, `statuses ${r1.status}/${second.status}`], [dials === 1, `dials: ${dials}`]];
+  },
+
   async 'stale-conference-end-ignored'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
     await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
