@@ -249,6 +249,14 @@ function escapeXml(text) {
     .replace(/'/g, '&apos;');
 }
 
+// Older app builds send "Unknown location" when location is unavailable;
+// treat that (and blanks) as no location so the intro skips it.
+function cleanLocation(raw) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value || value.toLowerCase() === 'unknown location') return null;
+  return value;
+}
+
 function getOrCreateSession(sessionId) {
   if (!sessionId) throw new Error('sessionId required');
   if (!sessions[sessionId]) {
@@ -266,6 +274,8 @@ function getOrCreateSession(sessionId) {
       callerNumber: null,
       callerLocation: null,
       introPlayed: false,
+      calleeJoined: false, // dispatcher has actually joined the conference
+      ending: false,       // caller hung up; goodbye in progress
       ttsQueue: [],
       announcementPlaying: false,
       currentlyPlayingItem: null,
@@ -273,6 +283,64 @@ function getOrCreateSession(sessionId) {
   }
   sessions[sessionId].lastActivityAt = Date.now();
   return sessions[sessionId];
+}
+
+// Whether the dispatcher is in the conference. Trusts the participant-join
+// webhook when it has arrived; otherwise asks Twilio, since that webhook can
+// lag behind the dispatcher actually joining.
+const CALLEE_LOOKUP_MIN_INTERVAL_MS = 2000;
+
+async function isCalleeInConference(session, { force = false } = {}) {
+  if (session.calleeJoined) return true;
+  if (!session.conferenceSid || !session.calleeCallSid) return false;
+
+  // At most one Twilio lookup in flight per session, and a "not joined"
+  // answer is reused briefly, so repeated registrations or requests can't
+  // flood Twilio while the dispatcher is still ringing.
+  if (session.calleeLookup) {
+    const joined = await session.calleeLookup;
+    // Hang-up (force) must not trust a lookup that started before it: the
+    // dispatcher may have answered since. Re-check with a fresh lookup.
+    if (joined || !force) return joined;
+    if (session.calleeJoined) return true;
+    if (!session.conferenceSid || !session.calleeCallSid) return false;
+    if (session.calleeLookup) return session.calleeLookup; // started after ours: fresh enough
+  } else if (!force && Date.now() - (session.calleeLookupAt || 0) < CALLEE_LOOKUP_MIN_INTERVAL_MS) {
+    return false;
+  }
+  return startCalleeLookup(session);
+}
+
+// Starts a Twilio participant lookup and records it as the session's
+// in-flight lookup until it settles.
+function startCalleeLookup(session) {
+  const { conferenceSid, calleeCallSid } = session;
+  session.calleeLookupAt = Date.now();
+  const lookup = (async () => {
+    try {
+      const participant = await client
+        .conferences(conferenceSid)
+        .participants(calleeCallSid)
+        .fetch();
+      // A leave/end event may have landed while we waited; don't overwrite it.
+      if (session.conferenceSid !== conferenceSid || session.calleeCallSid !== calleeCallSid) {
+        return session.calleeJoined;
+      }
+      if (participant && participant.status !== 'left') {
+        session.calleeJoined = true;
+        return true;
+      }
+    } catch (err) {
+      if (err.status !== 404) console.error('participant lookup error:', err.message);
+    }
+    return false;
+  })();
+  session.calleeLookup = lookup;
+  // Registered first, so it clears the slot before any awaiting caller resumes.
+  lookup.finally(() => {
+    if (session.calleeLookup === lookup) session.calleeLookup = null;
+  });
+  return lookup;
 }
 
 function findSessionByCallSid(callSid) {
@@ -388,6 +456,27 @@ function cleanupSessionIfEmpty(sessionId) {
   }
 }
 
+// Safety net for sessions whose teardown events never arrived (app crashed,
+// callbacks lost). Sessions with no open sockets are dropped after 30 minutes
+// of inactivity; anything idle for 6 hours is dropped regardless.
+const SESSION_IDLE_MS = 30 * 60 * 1000;
+const SESSION_MAX_IDLE_MS = 6 * 60 * 60 * 1000;
+
+function sweepIdleSessions(now = Date.now()) {
+  for (const [sessionId, session] of Object.entries(sessions)) {
+    const idleMs = now - (session.lastActivityAt || 0);
+    const hasOpenSockets =
+      (session.appWs && session.appWs.readyState === WebSocket.OPEN) ||
+      Object.keys(session.streams || {}).length > 0;
+    if (idleMs > SESSION_MAX_IDLE_MS || (!hasOpenSockets && idleMs > SESSION_IDLE_MS)) {
+      delete sessions[sessionId];
+      console.log(`Swept idle session ${sessionId}`);
+    }
+  }
+}
+
+setInterval(sweepIdleSessions, 5 * 60 * 1000).unref();
+
 function scheduleTtsFileDelete(filePath, delayMs = 10 * 60 * 1000) {
   setTimeout(() => {
     fs.unlink(filePath, (err) => {
@@ -430,7 +519,7 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'register' && msg.sessionId) {
         const session = getOrCreateSession(msg.sessionId);
         session.appWs = ws;
-        notifyApp(session, {
+        const sendRegistered = () => notifyApp(session, {
           type: 'server',
           event: 'registered',
           sessionId: session.sessionId,
@@ -438,7 +527,22 @@ wss.on('connection', (ws, req) => {
           appCallSid: session.appCallSid,
           calleeCallSid: session.calleeCallSid,
           conferenceSid: session.conferenceSid,
+          // Lets a reconnecting app recover state it missed while offline.
+          calleeJoined: session.calleeJoined,
         });
+        sendRegistered();
+
+        // The join webhook may be late or lost; confirm with Twilio and, if
+        // the dispatcher is there, tell this socket (if it's still the app's).
+        if (!session.calleeJoined && session.conferenceSid && session.calleeCallSid) {
+          isCalleeInConference(session)
+            .then((joined) => {
+              if (joined && sessions[session.sessionId] === session && session.appWs === ws) {
+                sendRegistered();
+              }
+            })
+            .catch((err) => console.error('register lookup error:', err.message));
+        }
       }
     });
 
@@ -547,6 +651,7 @@ wss.on('connection', (ws, req) => {
           try { deepgramLive?.finish(); } catch {}
           if (sessionId && callSid && sessions[sessionId]?.streams?.[callSid]) {
             delete sessions[sessionId].streams[callSid];
+            cleanupSessionIfEmpty(sessionId);
           }
           break;
         }
@@ -701,7 +806,7 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
   
       session.calleeCallSid = calleeCall.sid;
       session.callerNumber = req.body.callerNumber || null;
-      session.callerLocation = req.body.location || null;
+      session.callerLocation = cleanLocation(req.body.location);
 
       res.json({
         ok: true,
@@ -773,7 +878,8 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
     {
       participantLabel: session.calleeParticipantLabel,
       startConferenceOnEnter: true,
-      endConferenceOnExit: false,
+      // If the dispatcher hangs up, end the conference so the app leg drops too.
+      endConferenceOnExit: true,
       beep: false,
       statusCallback: `${PUBLIC_BASE_URL}/conference-events`,
       statusCallbackMethod: 'POST',
@@ -793,8 +899,8 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
  */
 
 async function drainTtsQueue(session) {
-  if (session.announcementPlaying || session.ttsQueue.length === 0) return;
-  if (!session.conferenceSid) return;
+  if (session.announcementPlaying || session.ttsQueue.length === 0) return null;
+  if (!session.conferenceSid) return null;
 
   const item = session.ttsQueue.shift();
   session.announcementPlaying = true;
@@ -839,15 +945,21 @@ async function drainTtsQueue(session) {
     clearTimeout(fallbackTimer);
     console.error('drainTtsQueue announce error:', err.message);
     session.announcementPlaying = false;
+    session.currentlyPlayingItem = null;
     // Skip failed item and try the next one
     drainTtsQueue(session).catch(e => console.error('drainTtsQueue retry error:', e.message));
+    return { item, error: err };
   }
+  return { item };
 }
 
+// Queues an item and starts playback if idle. Throws if this item was played
+// straight away and Twilio rejected it, so callers can report the failure.
 async function enqueueTts(session, item) {
   session.ttsQueue.push(item);
   console.log(`TTS enqueued for session ${session.sessionId} (queue depth: ${session.ttsQueue.length}, playing: ${session.announcementPlaying})`);
-  await drainTtsQueue(session);
+  const result = await drainTtsQueue(session);
+  if (result?.item === item && result.error) throw result.error;
 }
 
 async function synthesizeToAnnounceUrl(text, voiceId) {
@@ -920,15 +1032,36 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
   const roomName = FriendlyName || '';
   const sessionId = roomName.startsWith('room_') ? roomName.slice(5) : null;
 
-  if (sessionId) {
-    const session = getOrCreateSession(sessionId);
-    session.conferenceSid = ConferenceSid || session.conferenceSid;
+  // Departure/end callbacks can arrive after the session was freed; don't
+  // recreate it (or reattach the ended conference) for those.
+  const isTeardownEvent =
+    StatusCallbackEvent === 'participant-leave' || StatusCallbackEvent === 'conference-end';
+  const session = !sessionId ? null
+    : isTeardownEvent ? sessions[sessionId] || null
+    : getOrCreateSession(sessionId);
+
+  if (session) {
+    if (!isTeardownEvent) {
+      session.conferenceSid = ConferenceSid || session.conferenceSid;
+    }
 
     if (ParticipantLabel === session.appParticipantLabel) {
       session.appCallSid = CallSid || session.appCallSid;
     }
     if (ParticipantLabel === session.calleeParticipantLabel) {
       session.calleeCallSid = CallSid || session.calleeCallSid;
+    }
+
+    // Track legs leaving so the session can be freed once everything is gone.
+    if (StatusCallbackEvent === 'participant-join' && ParticipantLabel === session.calleeParticipantLabel) {
+      session.calleeJoined = true;
+    }
+    if (StatusCallbackEvent === 'participant-leave') {
+      if (ParticipantLabel === session.appParticipantLabel) session.appCallSid = null;
+      if (ParticipantLabel === session.calleeParticipantLabel) {
+        session.calleeCallSid = null;
+        session.calleeJoined = false;
+      }
     }
 
     if (
@@ -978,9 +1111,20 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
     });
   }
 
+  if (session && StatusCallbackEvent === 'conference-end') {
+    session.appCallSid = null;
+    session.calleeJoined = false;
+    session.calleeCallSid = null;
+    session.conferenceSid = null;
+    session.ttsQueue = [];
+    cleanupSessionIfEmpty(sessionId);
+  }
+
   console.log(`[conf-event] ${StatusCallbackEvent} | room=${FriendlyName} | label=${ParticipantLabel} | callSid=${CallSid}`);
   res.sendStatus(200);
 });
+
+const FINAL_CALL_STATUSES = new Set(['completed', 'busy', 'no-answer', 'failed', 'canceled']);
 
 app.post('/call-status', requireTwilioSignature, (req, res) => {
   const { CallSid, CallStatus } = req.body;
@@ -998,8 +1142,15 @@ app.post('/call-status', requireTwilioSignature, (req, res) => {
     if (CallSid === session.appCallSid && CallStatus === 'completed') {
       session.appCallSid = null;
     }
-    if (CallSid === session.calleeCallSid && CallStatus === 'completed') {
+    if (CallSid === session.calleeCallSid && FINAL_CALL_STATUSES.has(CallStatus)) {
       session.calleeCallSid = null;
+      // The dispatcher's leg is gone (hung up, busy, no answer...). End the
+      // conference so the app leg isn't left connected on its own.
+      if (session.conferenceSid) {
+        client.conferences(session.conferenceSid)
+          .update({ status: 'completed' })
+          .catch(err => console.error('end conference error:', err.message));
+      }
     }
 
     cleanupSessionIfEmpty(session.sessionId);
@@ -1052,9 +1203,19 @@ app.post('/speak', requireClientAuth, async (req, res) => {
   if (!session?.conferenceSid) {
     return res.status(409).json({ error: 'Conference not ready' });
   }
+  if (session.ending) {
+    return res.status(409).json({ error: 'Call is ending' });
+  }
+  if ((target === 'callee' || target === 'both') && !(await isCalleeInConference(session))) {
+    return res.status(409).json({ error: 'Dispatcher has not answered yet' });
+  }
 
   try {
     const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
+    // The caller may have hung up while the audio was being generated.
+    if (session.ending) {
+      return res.status(409).json({ error: 'Call is ending' });
+    }
 
     const targetCallSids = [];
     if (target === 'callee' || target === 'both') {
@@ -1110,11 +1271,22 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
     return res.status(404).json({ error: 'Session not found' });
   }
 
-  // No conference yet (callee never answered, or already torn down) — skip the
-  // TTS and tell the app to hang up immediately.
-  if (!session.conferenceSid || !session.calleeCallSid) {
-    notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso(), reason: 'no-conference' });
-    return res.json({ ok: true, skipped: 'no-conference' });
+  session.ending = true;
+
+  // Dispatcher hasn't answered (still ringing, or already gone): stop the
+  // ringing leg so their phone doesn't keep ringing, skip the goodbye, and
+  // tell the app to hang up now.
+  const calleeInConference = await isCalleeInConference(session, { force: true });
+  if (!calleeInConference) {
+    if (session.calleeCallSid) {
+      const calleeSid = session.calleeCallSid;
+      // 'canceled' only works while ringing; if they answered in the meantime, end it.
+      client.calls(calleeSid).update({ status: 'canceled' })
+        .catch(() => client.calls(calleeSid).update({ status: 'completed' }))
+        .catch(err => console.error('cancel ringing leg error:', err.message));
+    }
+    notifyApp(session, { type: 'call-ending', sessionId, ts: nowIso(), reason: 'not-answered' });
+    return res.json({ ok: true, skipped: 'not-answered' });
   }
 
   // Drop any pending TTS items — the user is leaving, only the goodbye matters.
