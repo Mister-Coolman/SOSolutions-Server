@@ -312,6 +312,34 @@ const scenarios = {
     ];
   },
 
+  async 'duplicate-announcement-callback-is-ignored'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    await s.post('/speak', { sessionId: 's1', text: 'one' });
+    await s.post('/speak', { sessionId: 's1', text: 'two' });
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    // Twilio delivers the intro's end twice (same SequenceNumber, current Timestamp).
+    const introEnd = {
+      ConferenceSid: 'CF1', FriendlyName: 'room_s1', CallSid: 'CA_callee', ParticipantLabel: 'callee-s1',
+      StatusCallbackEvent: 'announcement-fail', SequenceNumber: '7', Timestamp: new Date().toUTCString(),
+    };
+    await s.twilio('/conference-events', introEnd); // intro failed -> 'one' plays
+    await sleep(150);
+    const afterIntro = await played();
+    await s.twilio('/conference-events', introEnd); // duplicate while 'one' plays
+    await sleep(150);
+    const afterDup = await played();
+    const errors = app.messages.filter((m) => m.type === 'speaking' && m.state === 'error').length;
+    app.ws.close();
+    return [
+      [afterDup === afterIntro, `duplicate didn't skip 'one' (${afterIntro} -> ${afterDup})`],
+      [errors === 1, `one error reported, not two (${errors})`],
+    ];
+  },
+
   async 'both-target-waits-for-every-leg'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
     await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');

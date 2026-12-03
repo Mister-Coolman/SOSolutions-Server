@@ -113,9 +113,13 @@ credentials, use the scenario harness.
   `announcement-end` and `announcement-fail`, and both must advance the TTS queue. Only the
   first participant's settings apply, so both legs send the same list.
 - **Announcement callbacks carry no announcement ID**, only the leg's `CallSid` (absent if the
-  participant already left) and a `Timestamp`. The playing item tracks `pendingCallSids` and
-  `startedAt`; an event counts only for a pending leg and if not generated before the item
-  started, and the queue advances when every leg has reported.
+  participant already left), a `Timestamp` and a `SequenceNumber`. Exact redeliveries are
+  dropped by `SequenceNumber`. The playing item tracks `pendingCallSids` and `startedAt`; an
+  event counts only for a pending leg (a missing `CallSid` is credited to the only pending
+  leg) and if not generated more than 2 s before the item started (a missing `Timestamp` is
+  accepted). The queue advances when every leg has reported. Known gap: if the 45 s fallback
+  fires while the previous item is still really playing, its late end can be credited to the
+  next item.
 - **Participant lookups:** a fetched participant is in the call only when `status` is
   `connected` (others: `queued`, `connecting`, `ringing`, `complete`, `failed`; there is no
   `left`).

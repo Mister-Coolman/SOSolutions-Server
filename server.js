@@ -934,8 +934,15 @@ async function drainTtsQueue(session) {
       console.warn(`[TTS] Session ${session.sessionId}: announcement end/fail never arrived after ${fallbackMs}ms — unblocking queue`);
       session.announcementPlaying = false;
       session.currentlyPlayingItem = null;
+      const failed = item.failedCallSids.length > 0;
+      if (failed) {
+        notifyApp(session, {
+          type: 'speaking', state: 'error', sessionId: session.sessionId,
+          target: item.target || 'callee', text: item.text || '', reason: 'announcement-failed', ts: nowIso(),
+        });
+      }
       if (item.endCallAfter) {
-        notifyApp(session, { type: 'call-ending', sessionId: session.sessionId, ts: nowIso(), reason: 'fallback-timeout' });
+        notifyApp(session, { type: 'call-ending', sessionId: session.sessionId, ts: nowIso(), reason: failed ? 'tts-failed' : 'fallback-timeout' });
       } else if (session.ttsQueue.length > 0) {
         drainTtsQueue(session).catch(e => console.error('drainTtsQueue fallback retry:', e.message));
       } else {
@@ -1093,12 +1100,17 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
     if (StatusCallbackEvent === 'announcement-end' || StatusCallbackEvent === 'announcement-fail') {
       const playing = session.currentlyPlayingItem;
       const eventMs = Date.parse(req.body.Timestamp || '');
+      // Twilio redelivers a callback with the same SequenceNumber: drop exact duplicates.
+      const seq = req.body.SequenceNumber;
+      session.announcementSeqs ||= new Set();
+      const duplicate = !!seq && session.announcementSeqs.has(seq);
+      if (seq) session.announcementSeqs.add(seq);
       // Ignore events that can't be for the playing item: nothing playing, a leg
       // it isn't waiting on, or generated before it started (a late or duplicate
       // callback for an earlier item; 2 s slack for clock skew).
       // CallSid is only sent while the participant is still in the conference.
       const legSid = CallSid || (playing?.pendingCallSids.size === 1 ? [...playing.pendingCallSids][0] : null);
-      const forPlaying = playing &&
+      const forPlaying = !duplicate && playing &&
         playing.pendingCallSids.has(legSid) &&
         !(eventMs < playing.startedAt - 2000);
       if (!forPlaying) {
