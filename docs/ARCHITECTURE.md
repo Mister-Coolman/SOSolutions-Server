@@ -59,7 +59,8 @@ WebSocket messages to the app (`type`):
 - `transcription` (`transcript`, `isFinal`, `confidence`, `role`, `callSid`)
 - `speaking` (`state`: `start`, `stop`, `error`). `error` carries `target`, plus `error` (a
   `/speak` failure) or `reason: announcement-failed` and the `text` that didn't play (Twilio
-  `announcement-fail`); the app only clears its banner on `error` today
+  `announcement-fail`, or Twilio rejected a queued item); the app clears its banner on any
+  `error` and marks the matching reply bubble "Not delivered" on `announcement-failed`
 - `call-status` (Twilio `CallStatus`, see Sharp edges)
 - `conference` (Twilio `StatusCallbackEvent`)
 - `server` (`event`: `registered`, `app-ws-connected`, `stream-started`; the app ignores
@@ -128,7 +129,7 @@ credentials, use the scenario harness.
   through `enqueueTts`. If Twilio rejects an item that was played straight away,
   `enqueueTts` throws so its request can report it; a *queued* item that Twilio rejects
   (its request already got 200) is reported over the WebSocket instead, like
-  `announcement-fail` (`speaking` error, or `call-ending` `tts-failed` for the goodbye).
+  `announcement-fail` (`speaking` error, plus `call-ending` `tts-failed` for the goodbye).
 - **Twilio signs the exact URL.** `PUBLIC_BASE_URL` must match the domain in the TwiML App
   and callbacks, or every webhook gets 403.
 - **Rate limits are per IP and in memory.** `/start-session` allows 5/min, which also limits
