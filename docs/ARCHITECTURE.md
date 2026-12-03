@@ -113,6 +113,11 @@ credentials, use the scenario harness.
 - **Rate limits are per IP and in memory.** `/start-session` allows 5/min, which also limits
   local test loops (the harness starts a fresh server per scenario for this reason).
 - **Node 24 required.** `node-app-attest` needs it; older Node fails at install or require.
+- **Keep `REQUIRE_APP_ATTEST` off.** The iOS app is built on a free personal Apple team, so
+  Debug builds can't attest and send only `X-App-Key`. Requiring attestation locks them out.
+- **App shows "Failed to connect (20103)"**: the `/token` JWT was rejected because
+  `TWILIO_API_KEY` doesn't belong to `TWILIO_ACCOUNT_SID` (wrong/deleted key, Test SID, or a
+  subaccount key), or the Twilio account is suspended or out of funds.
 - **Single instance only.** Sessions, challenges and limits are in memory.
 - **Status callback names:** call `CallStatus` values are `queued`, `initiated`, `ringing`, `in-progress`,
   `completed`, `busy`, `no-answer`, `failed`, `canceled` (not "answered"). Conference events
