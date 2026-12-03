@@ -4,3 +4,6 @@ tmp_audio
 tmp-tts
 .DS_Store
 data
+
+# Verification evidence from .claude/skills/verify-change (summarize in PRs, do not commit)
+.verification/

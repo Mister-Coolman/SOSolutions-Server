@@ -1,0 +1,121 @@
+# Architecture map
+
+A map for finding your way around `server.js`. The [README](../README.md) explains the call
+lifecycle, the playback queue, the API tables and env vars in prose; this file says where
+each piece lives and what to watch out for. Keep it current: update it in any PR that
+changes structure.
+
+## Shape
+
+- **One process, one file.** Everything is in [`server.js`](../server.js) (~1,450 lines),
+  split into sections marked `// -------------------- Name --------------------`.
+- **State is in memory.** `sessions` (keyed by the app-generated `sessionId`), App Attest
+  challenges and rate-limit counters live in the process. A restart drops live calls, and
+  the server can't run as more than one instance.
+- **Disk:** generated MP3s in `tmp-tts/` (deleted after 10 min); App Attest device keys in
+  `APP_ATTEST_STORE_PATH` (default `data/app-attest-keys.json`; must be a Railway volume).
+- **Deploy:** Railway, from `main`. Node 24+.
+
+## Section map (`server.js`)
+
+Rows are the `// ---- <name> ----` markers in `server.js` (grep for them), in file order;
+approximate start lines in brackets. The first rows are unmarked code above the first marker.
+
+| Section marker | Key functions / routes | Owns |
+| --- | --- | --- |
+| *(top, unmarked)* | `REQUIRED_ENV`, `missingEnv` check | Env vars; exits if any required one is unset |
+| Request authentication (≈78) | `requireClientAuth`, `requireTwilioSignature`, `rateLimit`, `isAllowedDialTarget` | `X-App-Key` (+ App Attest bearer when required), Twilio signatures, per-IP limits, dial allow-list |
+| App Attest (≈143) | `verifyAttestSessionToken`, `signAttestSessionToken`, key store; **also** the session helpers (`getOrCreateSession`, `cleanLocation`, `isCalleeInConference` / `startCalleeLookup`, `findSessionByCallSid`, `notifyApp`, `cleanupSessionIfEmpty`, `sweepIdleSessions`) and Deepgram (`createDeepgramConnection`) | Attestation tokens, session lifecycle, "has the dispatcher joined?", speech-to-text |
+| WebSocket (≈490) | `wss.on('connection')`: `/app` and `/media-stream` | App event channel; Twilio media in → Deepgram |
+| Twilio Voice SDK token (≈683) | `GET /token` | Twilio Voice SDK access token |
+| App Attest endpoints (≈713) | `/attest/challenge`, `/attest/register`, `/attest/session` | Only registered when `APPLE_TEAM_ID` + `APP_BUNDLE_ID` are set |
+| Session bootstrap (≈781) | `POST /start-session` | Dials the dispatcher (outbound PSTN leg) |
+| TwiML endpoints (≈823) | `/twiml/app-join`, `/twiml/callee-join` | Conference joins; callee leg starts the media stream |
+| TTS queue (≈893) | `drainTtsQueue`, `enqueueTts`, `synthesizeToAnnounceUrl` | ElevenLabs synthesis, one announcement at a time |
+| Intro message (≈994) | `playIntroMessage` | Spoken when the dispatcher joins |
+| Status callbacks (≈1021) | `POST /conference-events`, `POST /call-status` | Twilio events → session state + app notifications |
+| Conference participant controls (≈1162) | `POST /mute` | |
+| ElevenLabs TTS via conference announcement (≈1193) | `POST /speak`, `POST /end-call`, `GET /tts/:file`, `GET /tts-twiml/:file` | Replies and the goodbye |
+| Fireworks passthrough (≈1346) | `POST /fireworks/chat`, `stripReasoningFromResponse` | Photo descriptions for the app (model chosen by the app) |
+| Health/debug (≈1419) | `GET /health`, `GET /sessions/:sessionId` | |
+| Startup (≈1450) | `server.listen(PORT)` | |
+
+## Data flow of a call
+
+```text
+iOS app ──GET /token──────────────► server ──► Twilio access token
+iOS app ══WS /app?sessionId═══════► server     (register → "registered")
+iOS app ──Voice SDK connect───────► Twilio ──POST /twiml/app-join──► conference room_<id>  (label app-<id>)
+iOS app ──POST /start-session─────► server ──calls.create──► dispatcher phone
+dispatcher answers ──► Twilio ──POST /twiml/callee-join──► <Stream> + conference (label callee-<id>)
+Twilio ══WS /media-stream (callee audio)══► server ══► Deepgram ──► "transcription" ══► app
+Twilio ──POST /conference-events──► server   (participant-join callee → intro TTS)
+iOS app ──POST /speak─────────────► server ──ElevenLabs──► MP3 ──announceUrl──► dispatcher
+iOS app ──POST /end-call──────────► server ──goodbye TTS──► announcement-end ──"call-ending"══► app
+```
+
+WebSocket messages to the app (`type`):
+
+- `transcription` (`text`)
+- `speaking` (`state`: `start`, `stop`, `error`)
+- `call-status` (Twilio `CallStatus`, see Sharp edges)
+- `conference` (Twilio `StatusCallbackEvent`)
+- `server` (`event`: `registered`, `app-ws-connected`, `stream-started`; the app ignores
+  `stream-started` today)
+- `call-ending` (`reason`: `not-answered`, `tts-failed`, `fallback-timeout`, or none)
+
+ The app's handler
+is `handleWebSocketMessage` in the client's `SOSolutions/Chat/VoIPView.swift`; change both
+sides together.
+
+## Session state that matters
+
+| Field | Set by | Meaning |
+| --- | --- | --- |
+| `conferenceSid` | conference events (not teardown events) | Present once the conference exists |
+| `appCallSid` / `calleeCallSid` | `/start-session`, conference events, `/media-stream` `start` (callee); cleared on leave / final status | Legs still alive |
+| `calleeJoined` | `participant-join` of `callee-<id>`, or a Twilio participant lookup | Dispatcher is actually in the conference (not just dialed) |
+| `ending` | `/end-call` | Caller hung up; replies are refused |
+| `ttsQueue`, `announcementPlaying`, `currentlyPlayingItem` | TTS queue | Playback serialization |
+| `lastActivityAt` | `getOrCreateSession` | Used by the idle sweep |
+
+## Tests and verification
+
+- No unit tests and no `npm test`.
+- [`.claude/skills/verify-change/scenarios.cjs`](../.claude/skills/verify-change/scenarios.cjs)
+  runs call-flow scenarios against a real server process with Twilio and ElevenLabs
+  stubbed ([`stub-services.cjs`](../.claude/skills/verify-change/stub-services.cjs)).
+  Twilio signature checks are skipped there (`SKIP_TWILIO_SIGNATURE_VALIDATION=true`).
+
+## Running locally
+
+See the README ("Running locally"): `npm install`, fill `.env` from `.env.example`,
+`node server.js`, and an ngrok (or Railway) URL as `PUBLIC_BASE_URL` for real calls. Without
+credentials, use the scenario harness.
+
+## Sharp edges
+
+- **Twilio callbacks are unreliable in order and timing.** `participant-join` can arrive
+  after the dispatcher is already talking; `participant-leave` / `conference-end` can arrive
+  after the session was freed. Rules that came out of review:
+  - Teardown events must not recreate a session or reattach an ended `conferenceSid`
+    (use `sessions[id]`, not `getOrCreateSession`).
+  - "Dialed" is not "joined": `calleeCallSid` exists while the phone is still ringing. Use
+    `calleeJoined` / `isCalleeInConference`, never the SID alone.
+  - Twilio participant lookups are deduplicated and throttled (2 s); `/end-call` passes
+    `force` so it never trusts a lookup that started before it.
+- **Announcements, not `<Say>`.** Updating the live call's TwiML kills the media stream and
+  transcription. Speak only through conference announcements (README explains why).
+- **One announcement at a time.** A second announcement truncates the first; always go
+  through `enqueueTts`. If the first item fails to play, `enqueueTts` throws so the caller
+  can report it.
+- **Twilio signs the exact URL.** `PUBLIC_BASE_URL` must match the domain in the TwiML App
+  and callbacks, or every webhook gets 403.
+- **Rate limits are per IP and in memory.** `/start-session` allows 5/min, which also limits
+  local test loops (the harness starts a fresh server per scenario for this reason).
+- **Node 24 required.** `node-app-attest` needs it; older Node fails at install or require.
+- **Single instance only.** Sessions, challenges and limits are in memory.
+- **Status callback names:** call `CallStatus` values are `queued`, `initiated`, `ringing`, `in-progress`,
+  `completed`, `busy`, `no-answer`, `failed`, `canceled` (not "answered"). Conference events
+  are `conference-start`, `participant-join`, `participant-leave`, `conference-end`,
+  `announcement-end`, ….
