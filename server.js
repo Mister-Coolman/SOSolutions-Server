@@ -278,6 +278,7 @@ function getOrCreateSession(sessionId) {
       ending: false,       // caller hung up; goodbye in progress
       ttsQueue: [],
       announcementPlaying: false,
+      announcementSeqs: new Set(), // '<ConferenceSid>:<SequenceNumber>' of announcement callbacks seen
       currentlyPlayingItem: null,
     };
   }
@@ -1101,8 +1102,8 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
       const playing = session.currentlyPlayingItem;
       const eventMs = Date.parse(req.body.Timestamp || '');
       // Twilio redelivers a callback with the same SequenceNumber: drop exact duplicates.
-      const seq = req.body.SequenceNumber;
-      session.announcementSeqs ||= new Set();
+      // SequenceNumber counts per conference, so key it by ConferenceSid.
+      const seq = req.body.SequenceNumber ? `${ConferenceSid}:${req.body.SequenceNumber}` : null;
       const duplicate = !!seq && session.announcementSeqs.has(seq);
       if (seq) session.announcementSeqs.add(seq);
       // Ignore events that can't be for the playing item: nothing playing, a leg

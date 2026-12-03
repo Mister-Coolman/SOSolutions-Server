@@ -79,6 +79,7 @@ The app's handler is `handleWebSocketMessage` in the client's
 | `calleeJoined` | `participant-join` of `callee-<id>`, or a Twilio participant lookup | Dispatcher is actually in the conference (not just dialed) |
 | `ending` | `/end-call` | Caller hung up; replies are refused |
 | `ttsQueue`, `announcementPlaying`, `currentlyPlayingItem` | TTS queue | Playback serialization |
+| `announcementSeqs` | announcement callbacks | `ConferenceSid:SequenceNumber` already handled, to drop Twilio redeliveries |
 | `lastActivityAt` | `getOrCreateSession` | Used by the idle sweep |
 
 ## Tests and verification
