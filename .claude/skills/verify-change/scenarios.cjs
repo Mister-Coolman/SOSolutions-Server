@@ -199,6 +199,28 @@ const scenarios = {
     ];
   },
 
+  async 'app-socket-close-during-dial-keeps-call'(s) {
+    // The app's WebSocket drops during the dial, before its leg's join webhook: the session
+    // is freed as empty, but the call is live and must not be canceled.
+    const app = await s.appSocket('s1');
+    app.register();
+    await sleep(50);
+    s.stub({ createDelayMs: 300 });
+    const started = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    app.ws.close();
+    const r = await started;
+    s.stub({ createDelayMs: 0 });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee');
+    const left = await s.sessions();
+    return [
+      [r.status === 200, `POST /start-session -> ${r.status}`],
+      [!canceled, 'dispatcher leg not canceled'],
+      [left === 1, `session kept: ${left}`],
+    ];
+  },
+
   async 'stale-conference-end-ignored'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
     await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');

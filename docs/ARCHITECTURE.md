@@ -112,9 +112,11 @@ credentials, use the scenario harness.
     stop it. `cancelCalleeLeg` runs from `/end-call` and from `conference-end` (app leg
     dropped before an answer, no `/end-call` coming); otherwise the phone keeps ringing
     with nobody on the call, and an app retry dials a second time. `conference-end` sets
-    `conferenceEnded`; `/start-session` checks it (and that the session still exists) after
-    `calls.create` returns and cancels a dial that lands after the app left (409). A
-    `conference-end` for a different `ConferenceSid` is ignored.
+    `conferenceEnded`; `/start-session` checks it after `calls.create` returns and cancels
+    a dial that lands after the app left (409), and `/twiml/callee-join` hangs up instead
+    of starting a new conference. A freed session is *not* proof the app left (its
+    WebSocket can close before the app leg's join webhook): `/start-session` restores it.
+    A `conference-end` for a different `ConferenceSid` is ignored.
   - Twilio participant lookups are deduplicated and throttled (2 s); `/end-call` passes
     `force` so it never trusts a lookup that started before it.
 - **Announcements, not `<Say>`.** Updating the live call's TwiML kills the media stream and

@@ -809,12 +809,16 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
       });
   
       // The app's leg can drop while the dial is in flight: its conference-end then found
-      // no leg to cancel (and may have freed the session). The callee is only dialed once
-      // the app's conference exists, so an end before this point means the app is gone.
-      if (sessions[sessionId] !== session || session.conferenceEnded) {
+      // no leg to cancel. The callee is only dialed once the app's conference exists, so an
+      // end before this point means the app is gone. (conference-end sets the flag before
+      // it frees the session, so this object still carries it.)
+      if (session.conferenceEnded) {
         cancelCalleeLeg(calleeCall.sid);
         return res.status(409).json({ error: 'Call already ended' });
       }
+      // Freed for another reason (the app's WebSocket closed before its leg's join
+      // webhook): the call is still live, so put the session back.
+      if (!sessions[sessionId]) sessions[sessionId] = session;
 
       session.calleeCallSid = calleeCall.sid;
       session.callerNumber = req.body.callerNumber || null;
@@ -875,6 +879,10 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
   const sessionId = req.body.sessionId || req.query.sessionId;
   if (!sessionId) {
     return res.type('text/xml').send('<Response><Say>Missing session ID.</Say></Response>');
+  }
+  // The app's conference is over: don't start a new one with the dispatcher alone in it.
+  if (sessions[sessionId]?.conferenceEnded) {
+    return res.type('text/xml').send('<Response><Hangup/></Response>');
   }
 
   const session = getOrCreateSession(sessionId);
