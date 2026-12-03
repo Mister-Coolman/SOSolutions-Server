@@ -81,6 +81,7 @@ The app's handler is `handleWebSocketMessage` in the client's
 | `ending` | `/end-call` | Caller hung up; replies are refused |
 | `ttsQueue`, `announcementPlaying`, `currentlyPlayingItem` | TTS queue | Playback serialization |
 | `announcementSeqs` | announcement callbacks | `ConferenceSid:SequenceNumber` already handled, to drop Twilio redeliveries |
+| `abandonedLegs` | `drainTtsQueue` fallback timer; cleared per leg by the next item on it or an event on a leg nothing waits on | CallSids whose announcement was given up on while it may still be playing |
 | `lastActivityAt` | `getOrCreateSession` | Used by the idle sweep |
 
 ## Tests and verification
@@ -119,9 +120,18 @@ credentials, use the scenario harness.
   dropped by `SequenceNumber`. The playing item tracks `pendingCallSids` and `startedAt`; an
   event counts only for a pending leg (a missing `CallSid` is credited to the only pending
   leg) and if not generated more than 2 s before the item started (a missing `Timestamp` is
-  accepted). The queue advances when every leg has reported. Known gap: if the 45 s fallback
-  fires while the previous item is still really playing, its late end can be credited to the
-  next item.
+  accepted). The queue advances when every leg has reported. The fallback timer is at least
+  45 s and at least the item's play time (`playMs`: 1 s for the TwiML pause + mp3 bytes/16, 128 kbit/s)
+  plus 15 s. If it gives up on an item anyway, its still-pending legs go into
+  `session.abandonedLegs`; the next item on such a leg cuts the old audio off, and Twilio's
+  end for the cut-off audio arrives late. So that item ignores the first event (with a
+  `CallSid`) on that leg that arrives sooner than `playMs - 500` after Twilio accepted it for
+  that leg. If that guess is wrong, the item waits for its own fallback instead of being cut
+  off. A swallowed `announcement-fail` (`swallowedFail`) is reported as not delivered whether
+  the item then completes normally or by fallback: it may have been the item's own failure.
+  Known gap: a leg holds one abandoned mark, so if two cut-off audios end late on the same
+  leg (needs a fallback plus a `both` item rejected on its second leg), the second end can
+  still be credited to the next item.
 - **Participant lookups:** a fetched participant is in the call only when `status` is
   `connected` (others: `queued`, `connecting`, `ringing`, `complete`, `failed`; there is no
   `left`).

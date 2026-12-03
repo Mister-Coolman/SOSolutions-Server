@@ -279,6 +279,7 @@ function getOrCreateSession(sessionId) {
       ttsQueue: [],
       announcementPlaying: false,
       announcementSeqs: new Set(), // '<ConferenceSid>:<SequenceNumber>' of announcement callbacks seen
+      abandonedLegs: new Set(), // CallSids the fallback timer gave up on (an announcement may still play)
       currentlyPlayingItem: null,
     };
   }
@@ -899,7 +900,7 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
 
 // -------------------- TTS queue --------------------
 /*
- * Each queue item: { announceUrl, targetCallSids, text, target }
+ * Each queue item: { announceUrl, playMs, targetCallSids, text, target, endCallAfter? }
  * Audio is generated eagerly (before enqueue) so there's no delay when dequeued.
  * drainTtsQueue fires the next item only when the previous announcement finishes
  * (Twilio sends 'announcement-end', or 'announcement-fail', for each target leg).
@@ -919,6 +920,12 @@ async function drainTtsQueue(session, { caller = null } = {}) {
   item.startedAt = Date.now();
   item.pendingCallSids = new Set(item.targetCallSids);
   item.failedCallSids = [];
+  // Legs where an earlier item, given up on by the fallback timer, may still be
+  // playing: starting this item cuts it off, and its late end must not count here.
+  item.staleLegs = new Set(item.targetCallSids.filter((sid) => session.abandonedLegs.has(sid)));
+  for (const sid of item.targetCallSids) session.abandonedLegs.delete(sid);
+  item.legStartedAt = {}; // CallSid -> when Twilio accepted this item for that leg
+  item.swallowedFail = false;
 
   notifyApp(session, {
     type: 'speaking',
@@ -931,13 +938,18 @@ async function drainTtsQueue(session, { caller = null } = {}) {
 
   // Fallback: if the 'announcement-end'/'-fail' events never arrive, unblock anyway.
   const wordCount = (item.text || '').split(/\s+/).length;
-  const fallbackMs = Math.max(45000, wordCount * 150 + 7000);
+  // Never before the audio could have finished. TTS_FALLBACK_MS overrides it (test harness only).
+  const fallbackOverride = Number(process.env.TTS_FALLBACK_MS);
+  const fallbackMs = fallbackOverride > 0
+    ? fallbackOverride
+    : Math.max(45000, (item.playMs || 0) + 15000, wordCount * 150 + 7000);
   const fallbackTimer = setTimeout(() => {
     if (session.announcementPlaying && session.currentlyPlayingItem === item) {
       console.warn(`[TTS] Session ${session.sessionId}: announcement end/fail never arrived after ${fallbackMs}ms — unblocking queue`);
       session.announcementPlaying = false;
       session.currentlyPlayingItem = null;
-      const failed = item.failedCallSids.length > 0;
+      for (const sid of item.pendingCallSids) session.abandonedLegs.add(sid);
+      const failed = item.failedCallSids.length > 0 || item.swallowedFail;
       if (failed) {
         notifyApp(session, {
           type: 'speaking', state: 'error', sessionId: session.sessionId,
@@ -960,6 +972,7 @@ async function drainTtsQueue(session, { caller = null } = {}) {
         .conferences(session.conferenceSid)
         .participants(callSid)
         .update({ announceUrl: item.announceUrl, announceMethod: 'GET' });
+      item.legStartedAt[callSid] = Date.now();
     }
     console.log(`[TTS] Playing for session ${session.sessionId} (fallback in ${fallbackMs}ms)`);
   } catch (err) {
@@ -967,6 +980,9 @@ async function drainTtsQueue(session, { caller = null } = {}) {
     console.error('drainTtsQueue announce error:', err.message);
     session.announcementPlaying = false;
     session.currentlyPlayingItem = null;
+    // Audio may still be playing on these legs (an abandoned earlier item, or this
+    // item where Twilio accepted it): keep the next item from taking its end.
+    for (const sid of [...item.staleLegs, ...Object.keys(item.legStartedAt)]) session.abandonedLegs.add(sid);
     if (item !== caller) {
       // A queued item: its request already got 200, so tell the app it was dropped.
       notifyApp(session, {
@@ -996,7 +1012,8 @@ async function enqueueTts(session, item) {
 
 async function synthesizeToAnnounceUrl(text, voiceId) {
   const elevenRes = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+    // mp3_44100_128 is the default; it's explicit because playMs below assumes 128 kbit/s.
+    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
     {
       method: 'POST',
       headers: {
@@ -1020,7 +1037,12 @@ async function synthesizeToAnnounceUrl(text, voiceId) {
   fs.writeFileSync(filePath, audioBuffer);
   scheduleTtsFileDelete(filePath);
 
-  return `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`;
+  return {
+    announceUrl: `${PUBLIC_BASE_URL}/tts-twiml/${encodeURIComponent(fileName)}`,
+    // How long Twilio takes to play it: the TwiML's pause (counted as 1 s, in case
+    // Twilio rounds 1.5 down) plus the audio (128 kbit/s mp3 = 16 bytes per ms).
+    playMs: 1000 + Math.round(audioBuffer.length / 16),
+  };
 }
 
 // -------------------- Intro message --------------------
@@ -1038,10 +1060,11 @@ async function playIntroMessage(session) {
 
   const text = parts.join(' ');
 
-  const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
+  const { announceUrl, playMs } = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
 
   await enqueueTts(session, {
     announceUrl,
+    playMs,
     targetCallSids: [session.calleeCallSid],
     text,
     target: 'callee',
@@ -1124,9 +1147,24 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
       // callback for an earlier item; 2 s slack for clock skew).
       // CallSid is only sent while the participant is still in the conference.
       const legSid = CallSid || (playing?.pendingCallSids.size === 1 ? [...playing.pendingCallSids][0] : null);
-      const forPlaying = !duplicate && playing &&
+      let forPlaying = !duplicate && playing &&
         playing.pendingCallSids.has(legSid) &&
         !(eventMs < playing.startedAt - 2000);
+      // On a leg where the fallback gave up on an earlier item, the first event that
+      // arrives before this item could have finished playing is that earlier item's end
+      // (it was cut off when this item started). Only with a CallSid: a guessed leg
+      // could be the wrong one. If it was a fail, the fallback still reports it.
+      if (forPlaying && CallSid && playing.staleLegs.delete(legSid)) {
+        const legStart = playing.legStartedAt[legSid] ?? Date.now(); // update not back yet
+        if (Date.now() < legStart + (playing.playMs || 0) - 500) {
+          forPlaying = false;
+          if (StatusCallbackEvent === 'announcement-fail') playing.swallowedFail = true;
+        }
+      }
+      // An event on a leg nothing is waiting on: an abandoned announcement has ended.
+      if (!duplicate && CallSid && !(playing && playing.pendingCallSids.has(CallSid))) {
+        session.abandonedLegs.delete(CallSid);
+      }
       if (!forPlaying) {
         console.log(`[TTS] Ignoring stale '${StatusCallbackEvent}' for session ${sessionId}`);
       } else {
@@ -1139,7 +1177,10 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
       session.currentlyPlayingItem?.pendingCallSids.size === 0
     ) {
       const finished = session.currentlyPlayingItem;
-      const failed = finished.failedCallSids.length > 0;
+      // A fail swallowed as a stale event may have been this item's own: an end that
+      // completes it later can't prove it played, so report it as not delivered
+      // (a needless resend beats a reply the dispatcher never heard).
+      const failed = finished.failedCallSids.length > 0 || finished.swallowedFail;
       console.log(`[TTS] Announcement ${failed ? 'failed' : 'finished'} for session ${sessionId} — unblocking queue (depth: ${session.ttsQueue.length})`);
       session.currentlyPlayingItem = null;
       session.announcementPlaying = false;
@@ -1289,7 +1330,7 @@ app.post('/speak', requireClientAuth, async (req, res) => {
   }
 
   try {
-    const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
+    const { announceUrl, playMs } = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
     // The caller may have hung up while the audio was being generated.
     if (session.ending) {
       return res.status(409).json({ error: 'Call is ending' });
@@ -1309,6 +1350,7 @@ app.post('/speak', requireClientAuth, async (req, res) => {
 
     await enqueueTts(session, {
       announceUrl,
+      playMs,
       targetCallSids,
       text,
       target,
@@ -1379,10 +1421,11 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
   }
 
   try {
-    const announceUrl = await synthesizeToAnnounceUrl(text, ELEVENLABS_GOODBYE_VOICE_ID);
+    const { announceUrl, playMs } = await synthesizeToAnnounceUrl(text, ELEVENLABS_GOODBYE_VOICE_ID);
 
     await enqueueTts(session, {
       announceUrl,
+      playMs,
       targetCallSids: [session.calleeCallSid],
       text,
       target: 'callee',

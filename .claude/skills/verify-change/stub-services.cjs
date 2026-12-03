@@ -8,6 +8,7 @@
 //   { fetchDelayMs: n }           -> delay participant lookups (simulate slow Twilio)
 //   { participantStatus: 's' }    -> status Twilio reports for those participants (default 'connected')
 //   { failAnnounce: n }           -> reject the next n announceUrl updates (Twilio 5xx)
+//   { fallbackMs: n }             -> fallback timer of n ms for items started from now on (0 = default)
 const Module = require('module');
 const http = require('http');
 
@@ -96,5 +97,7 @@ process.on('message', (msg) => {
     if (typeof msg.fetchDelayMs === 'number') fetchDelayMs = msg.fetchDelayMs;
     if (typeof msg.participantStatus === 'string') participantStatus = msg.participantStatus;
     if (typeof msg.failAnnounce === 'number') failAnnounce = msg.failAnnounce;
+    // Shortens drainTtsQueue's fallback timer for items started from now on (0 = default).
+    if (typeof msg.fallbackMs === 'number') process.env.TTS_FALLBACK_MS = msg.fallbackMs ? String(msg.fallbackMs) : '';
   }
 });

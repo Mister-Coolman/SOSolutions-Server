@@ -40,6 +40,7 @@ async function startServer() {
     FIREWORKS_API_KEY: 'test', APP_API_KEY: APP_KEY,
     SKIP_TWILIO_SIGNATURE_VALIDATION: 'true',
     REQUIRE_APP_ATTEST: 'false', APPLE_TEAM_ID: '', APP_BUNDLE_ID: '',
+    TTS_FALLBACK_MS: '', // scenarios shorten it with s.stub({ fallbackMs })
   };
   const child = fork(SERVER, [], { env, cwd: REPO, execArgv: ['-r', STUB], stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let log = '';
@@ -428,6 +429,100 @@ const scenarios = {
       [one.status >= 500, `/speak -> ${one.status} (expect 5xx)`],
       [!wsReport, 'no announcement-failed over the WebSocket (would mark a second bubble)'],
     ];
+  },
+
+  async 'late-end-after-fallback-is-not-credited-to-next-item'(s) {
+    s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    s.stub({ fallbackMs: 0 });
+    await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
+    await s.post('/speak', { sessionId: 's1', text: 'two' });
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    // Fallback gives up on the intro -> 'one' plays, cutting the intro off.
+    for (let t = 0; t < 80 && (await played()) < 2; t++) await sleep(25);
+    const afterFallback = await played();
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
+    await sleep(150);
+    const afterLate = await played();
+    await sleep(1200); // 'one' (pause + audio) has had time to play
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // 'one' done
+    await sleep(150);
+    const afterOne = await played();
+    const failed = app.messages.some((m) => m.type === 'speaking' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [
+      [afterFallback === 2, `fallback moved on to 'one' (${afterFallback} announcements)`],
+      [afterLate === afterFallback, `intro's late end didn't skip 'one' (${afterFallback} -> ${afterLate})`],
+      [afterOne === afterFallback + 1, `'one''s own end plays 'two' (${afterLate} -> ${afterOne})`],
+      [!failed, "no reply reported as not delivered (the swallowed event was an end)"],
+    ];
+  },
+
+  async 'fail-swallowed-after-fallback-is-still-reported'(s) {
+    s.stub({ fallbackMs: 400 }); // intro and 'one' both time out
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
+    await sleep(500); // fallback gives up on the intro -> 'one' plays
+    // 'one' really fails at once; it looks like the cut-off intro's end, so it's held back.
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee');
+    await sleep(600); // 'one''s fallback fires
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [[err && err.text === 'one', `app told 'one' failed: ${err ? err.text : 'nothing'}`]];
+  },
+
+  async 'late-end-after-fallback-and-rejected-item-is-ignored'(s) {
+    s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    s.stub({ fallbackMs: 0 });
+    for (const text of ['one', 'two', 'three']) await s.post('/speak', { sessionId: 's1', text });
+    s.stub({ failAnnounce: 1 }); // Twilio rejects 'one', so 'two' starts straight after
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    for (let t = 0; t < 80 && (await played()) < 2; t++) await sleep(25); // fallback gives up on the intro
+    const afterFallback = await played();
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
+    await sleep(150);
+    const afterLate = await played();
+    return [
+      [afterFallback === 2, `intro then 'two' played (${afterFallback} announcements)`],
+      [afterLate === afterFallback, `intro's late end didn't skip 'two' (${afterFallback} -> ${afterLate})`],
+    ];
+  },
+
+  async 'fail-swallowed-then-old-end-still-reports-failure'(s) {
+    s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    s.stub({ fallbackMs: 0 });
+    await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    for (let t = 0; t < 80 && (await played()) < 2; t++) await sleep(25); // fallback -> 'one' plays
+    // 'one' fails at once (held back as possibly the intro's), then the cut-off intro's
+    // end arrives, stamped just before 'one' started, and completes 'one'.
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee');
+    await sleep(50);
+    await s.twilio('/conference-events', {
+      ConferenceSid: 'CF1', FriendlyName: 'room_s1', CallSid: 'CA_callee', ParticipantLabel: 'callee-s1',
+      StatusCallbackEvent: 'announcement-end', Timestamp: new Date(Date.now() - 1000).toUTCString(),
+    });
+    await sleep(150);
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [[err && err.text === 'one', `app told 'one' may not have played: ${err ? err.text : 'nothing'}`]];
   },
 
   async 'lookup-counts-only-connected-participants'(s) {

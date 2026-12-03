@@ -152,6 +152,7 @@ See `.env.example`.
 | `APP_API_KEY` | Yes | Shared key the iOS app sends as `X-App-Key` on HTTP routes and the `/app` WebSocket. Generate with `openssl rand -hex 32` |
 | `ALLOWED_DIAL_PREFIXES` | No | Comma-separated E.164 prefixes `/start-session` may dial. Default `+1` |
 | `SKIP_TWILIO_SIGNATURE_VALIDATION` | No | `true` disables Twilio signature checks. Local debugging only |
+| `TTS_FALLBACK_MS` | No | Overrides the announcement fallback timer (ms). Test harness only; leave unset |
 | `APPLE_TEAM_ID`, `APP_BUNDLE_ID` | No | Enable App Attest (`/attest/*` routes). Bundle ID is `SOSolutions.SOSolutions` |
 | `REQUIRE_APP_ATTEST` | No | `true` makes every app request also need an App Attest bearer token |
 | `APP_ATTEST_ALLOW_DEVELOPMENT` | No | `true` accepts development attestations from Xcode builds |
