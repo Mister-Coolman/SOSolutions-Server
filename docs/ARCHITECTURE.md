@@ -128,6 +128,9 @@ credentials, use the scenario harness.
   `CallSid`) on that leg that arrives sooner than `playMs - 500` after Twilio accepted it for
   that leg. If that guess is wrong, the item waits for its own fallback instead of being cut
   off; a swallowed `announcement-fail` is still reported when the fallback fires.
+  Known gap: a leg holds one abandoned mark, so if two cut-off audios end late on the same
+  leg (needs a fallback plus a `both` item rejected on its second leg), the second end can
+  still be credited to the next item.
 - **Participant lookups:** a fetched participant is in the call only when `status` is
   `connected` (others: `queued`, `connecting`, `ringing`, `complete`, `failed`; there is no
   `left`).

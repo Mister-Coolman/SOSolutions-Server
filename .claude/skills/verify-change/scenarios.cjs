@@ -441,7 +441,8 @@ const scenarios = {
     await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
     await s.post('/speak', { sessionId: 's1', text: 'two' });
     const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
-    await sleep(500); // fallback gives up on the intro -> 'one' plays, cutting the intro off
+    // Fallback gives up on the intro -> 'one' plays, cutting the intro off.
+    for (let t = 0; t < 80 && (await played()) < 2; t++) await sleep(25);
     const afterFallback = await played();
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
     await sleep(150);
@@ -484,7 +485,7 @@ const scenarios = {
     for (const text of ['one', 'two', 'three']) await s.post('/speak', { sessionId: 's1', text });
     s.stub({ failAnnounce: 1 }); // Twilio rejects 'one', so 'two' starts straight after
     const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
-    await sleep(500); // fallback gives up on the intro
+    for (let t = 0; t < 80 && (await played()) < 2; t++) await sleep(25); // fallback gives up on the intro
     const afterFallback = await played();
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // the cut-off intro's end
     await sleep(150);
