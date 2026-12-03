@@ -127,7 +127,8 @@ credentials, use the scenario harness.
   end for the cut-off audio arrives late. So that item ignores the first event (with a
   `CallSid`) on that leg that arrives sooner than `playMs - 500` after Twilio accepted it for
   that leg. If that guess is wrong, the item waits for its own fallback instead of being cut
-  off; a swallowed `announcement-fail` is still reported when the fallback fires.
+  off. A swallowed `announcement-fail` (`swallowedFail`) is reported as not delivered whether
+  the item then completes normally or by fallback: it may have been the item's own failure.
   Known gap: a leg holds one abandoned mark, so if two cut-off audios end late on the same
   leg (needs a fallback plus a `both` item rejected on its second leg), the second end can
   still be credited to the next item.

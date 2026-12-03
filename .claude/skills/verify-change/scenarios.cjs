@@ -434,6 +434,7 @@ const scenarios = {
   async 'late-end-after-fallback-is-not-credited-to-next-item'(s) {
     s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
     await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
     await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
     await sleep(100);
@@ -451,10 +452,13 @@ const scenarios = {
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // 'one' done
     await sleep(150);
     const afterOne = await played();
+    const failed = app.messages.some((m) => m.type === 'speaking' && m.reason === 'announcement-failed');
+    app.ws.close();
     return [
       [afterFallback === 2, `fallback moved on to 'one' (${afterFallback} announcements)`],
       [afterLate === afterFallback, `intro's late end didn't skip 'one' (${afterFallback} -> ${afterLate})`],
       [afterOne === afterFallback + 1, `'one''s own end plays 'two' (${afterLate} -> ${afterOne})`],
+      [!failed, "no reply reported as not delivered (the swallowed event was an end)"],
     ];
   },
 
@@ -494,6 +498,31 @@ const scenarios = {
       [afterFallback === 2, `intro then 'two' played (${afterFallback} announcements)`],
       [afterLate === afterFallback, `intro's late end didn't skip 'two' (${afterFallback} -> ${afterLate})`],
     ];
+  },
+
+  async 'fail-swallowed-then-old-end-still-reports-failure'(s) {
+    s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(100);
+    s.stub({ fallbackMs: 0 });
+    await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
+    const played = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    for (let t = 0; t < 80 && (await played()) < 2; t++) await sleep(25); // fallback -> 'one' plays
+    // 'one' fails at once (held back as possibly the intro's), then the cut-off intro's
+    // end arrives, stamped just before 'one' started, and completes 'one'.
+    await s.conf('s1', 'CF1', 'announcement-fail', 'callee-s1', 'CA_callee');
+    await sleep(50);
+    await s.twilio('/conference-events', {
+      ConferenceSid: 'CF1', FriendlyName: 'room_s1', CallSid: 'CA_callee', ParticipantLabel: 'callee-s1',
+      StatusCallbackEvent: 'announcement-end', Timestamp: new Date(Date.now() - 1000).toUTCString(),
+    });
+    await sleep(150);
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [[err && err.text === 'one', `app told 'one' may not have played: ${err ? err.text : 'nothing'}`]];
   },
 
   async 'lookup-counts-only-connected-participants'(s) {

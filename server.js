@@ -1177,7 +1177,10 @@ app.post('/conference-events', requireTwilioSignature, (req, res) => {
       session.currentlyPlayingItem?.pendingCallSids.size === 0
     ) {
       const finished = session.currentlyPlayingItem;
-      const failed = finished.failedCallSids.length > 0;
+      // A fail swallowed as a stale event may have been this item's own: an end that
+      // completes it later can't prove it played, so report it as not delivered
+      // (a needless resend beats a reply the dispatcher never heard).
+      const failed = finished.failedCallSids.length > 0 || finished.swallowedFail;
       console.log(`[TTS] Announcement ${failed ? 'failed' : 'finished'} for session ${sessionId} — unblocking queue (depth: ${session.ttsQueue.length})`);
       session.currentlyPlayingItem = null;
       session.announcementPlaying = false;
