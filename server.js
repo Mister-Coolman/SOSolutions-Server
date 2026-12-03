@@ -812,17 +812,18 @@ app.post('/start-session', requireClientAuth, dialLimiter, async (req, res) => {
       // no leg to cancel. The callee is only dialed once the app's conference exists, so an
       // end before this point means the app is gone. (conference-end sets the flag before
       // it frees the session, so this object still carries it.)
-      if (session.conferenceEnded) {
+      if (session.conferenceEnded || sessions[sessionId]?.conferenceEnded) {
         cancelCalleeLeg(calleeCall.sid);
         return res.status(409).json({ error: 'Call already ended' });
       }
       // Freed for another reason (the app's WebSocket closed before its leg's join
-      // webhook): the call is still live, so put the session back.
-      if (!sessions[sessionId]) sessions[sessionId] = session;
+      // webhook), the call is still live: write to the session as it is now, which a late
+      // join or a re-register may already have recreated, or put this one back.
+      const live = sessions[sessionId] || (sessions[sessionId] = session);
 
-      session.calleeCallSid = calleeCall.sid;
-      session.callerNumber = req.body.callerNumber || null;
-      session.callerLocation = cleanLocation(req.body.location);
+      live.calleeCallSid = calleeCall.sid;
+      live.callerNumber = req.body.callerNumber || null;
+      live.callerLocation = cleanLocation(req.body.location);
 
       res.json({
         ok: true,

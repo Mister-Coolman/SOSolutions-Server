@@ -221,6 +221,27 @@ const scenarios = {
     ];
   },
 
+  async 'session-recreated-during-dial-keeps-dispatcher-leg'(s) {
+    // The app's socket closes (session freed), then its leg's late join recreates the
+    // session, all while the dial is in flight: the dial must land on the live session,
+    // so a hang-up can still cancel the ringing leg.
+    const app = await s.appSocket('s1');
+    app.register();
+    await sleep(50);
+    s.stub({ createDelayMs: 300 });
+    const started = s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    await sleep(50);
+    app.ws.close();
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    const r = await started;
+    s.stub({ createDelayMs: 0 });
+    await s.post('/end-call', { sessionId: 's1' });
+    await sleep(150);
+    const canceled = (await s.events()).some((e) => e[0] === 'calls.update' && e[1] === 'CA_callee' && e[2] === 'canceled');
+    return [[r.status === 200, `POST /start-session -> ${r.status}`], [canceled, 'hang-up cancels the ringing leg']];
+  },
+
   async 'stale-conference-end-ignored'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
     await s.conf('s1', 'CF1', 'conference-start', 'app-s1', 'CA_app');
