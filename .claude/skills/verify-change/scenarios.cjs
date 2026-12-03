@@ -364,6 +364,72 @@ const scenarios = {
     ];
   },
 
+  async 'queued-reply-rejected-by-twilio-is-reported'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    const announces = () => s.events().then((ev) => ev.filter((e) => e[0] === 'participant.update' && e[2].announceUrl).length);
+    const one = await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind intro
+    await s.post('/speak', { sessionId: 's1', text: 'two' });
+    s.stub({ failAnnounce: 1 }); // Twilio rejects the next announcement ('one')
+    await sleep(50);
+    const before = await announces();
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done
+    await sleep(200);
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
+    const after = await announces(); // rejected updates are recorded as participant.update.failed
+    const errs = app.messages.filter((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed').length;
+    app.ws.close();
+    return [
+      [one.status === 200, `'one' accepted (queued) -> ${one.status}`],
+      [err && err.text === 'one', `app told 'one' was dropped: ${err ? err.text : 'nothing'}`],
+      [errs === 1, `reported once (${errs})`],
+      [after === before + 1, `queue moved on to 'two' (announcements ${before} -> ${after})`],
+    ];
+  },
+
+  async 'queued-goodbye-rejected-by-twilio-still-ends-call'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    await s.post('/end-call', { sessionId: 's1' }); // goodbye queued behind intro
+    s.stub({ failAnnounce: 1 });
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done
+    await sleep(200);
+    const endings = app.messages.filter((m) => m.type === 'call-ending');
+    const ending = endings[0];
+    app.ws.close();
+    return [
+      [ending && ending.reason === 'tts-failed', `call-ending: ${ending ? `reason=${ending.reason}` : 'not sent'}`],
+      [endings.length === 1, `sent once (${endings.length})`],
+    ];
+  },
+
+  async 'reply-rejected-at-once-is-reported-only-by-http'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done, queue idle
+    await sleep(100);
+    s.stub({ failAnnounce: 1 });
+    await sleep(50);
+    const one = await s.post('/speak', { sessionId: 's1', text: 'one' }); // plays at once, rejected
+    await sleep(150);
+    const wsReport = app.messages.some((m) => m.type === 'speaking' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [
+      [one.status >= 500, `/speak -> ${one.status} (expect 5xx)`],
+      [!wsReport, 'no announcement-failed over the WebSocket (would mark a second bubble)'],
+    ];
+  },
+
   async 'lookup-counts-only-connected-participants'(s) {
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
     await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');

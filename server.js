@@ -905,7 +905,9 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
  * (Twilio sends 'announcement-end', or 'announcement-fail', for each target leg).
  */
 
-async function drainTtsQueue(session) {
+// `caller` is the item whose enqueueTts() is awaiting this call: that caller
+// reports its own failure, so only other items are reported from here.
+async function drainTtsQueue(session, { caller = null } = {}) {
   if (session.announcementPlaying || session.ttsQueue.length === 0) return null;
   if (!session.conferenceSid) return null;
 
@@ -965,6 +967,17 @@ async function drainTtsQueue(session) {
     console.error('drainTtsQueue announce error:', err.message);
     session.announcementPlaying = false;
     session.currentlyPlayingItem = null;
+    if (item !== caller) {
+      // A queued item: its request already got 200, so tell the app it was dropped.
+      notifyApp(session, {
+        type: 'speaking', state: 'error', sessionId: session.sessionId,
+        target: item.target || 'callee', text: item.text || '', reason: 'announcement-failed', ts: nowIso(),
+      });
+      if (item.endCallAfter) {
+        notifyApp(session, { type: 'call-ending', sessionId: session.sessionId, ts: nowIso(), reason: 'tts-failed' });
+        return { item, error: err };
+      }
+    }
     // Skip failed item and try the next one
     drainTtsQueue(session).catch(e => console.error('drainTtsQueue retry error:', e.message));
     return { item, error: err };
@@ -977,7 +990,7 @@ async function drainTtsQueue(session) {
 async function enqueueTts(session, item) {
   session.ttsQueue.push(item);
   console.log(`TTS enqueued for session ${session.sessionId} (queue depth: ${session.ttsQueue.length}, playing: ${session.announcementPlaying})`);
-  const result = await drainTtsQueue(session);
+  const result = await drainTtsQueue(session, { caller: item });
   if (result?.item === item && result.error) throw result.error;
 }
 
