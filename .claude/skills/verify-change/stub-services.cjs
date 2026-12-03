@@ -8,6 +8,17 @@
 //   { fetchDelayMs: n }           -> delay participant lookups (simulate slow Twilio)
 //   { participantStatus: 's' }    -> status Twilio reports for those participants (default 'connected')
 const Module = require('module');
+const http = require('http');
+
+// Signature checks are off in this harness, so only accept connections from this
+// machine: bind server.listen(port) to 127.0.0.1 instead of all interfaces.
+const originalListen = http.Server.prototype.listen;
+http.Server.prototype.listen = function (port, ...rest) {
+  if (typeof port === 'string' || typeof port === 'number') {
+    if (typeof rest[0] !== 'string') return originalListen.call(this, port, '127.0.0.1', ...rest);
+  }
+  return originalListen.call(this, port, ...rest);
+};
 
 const events = [];
 let inConference = [];
