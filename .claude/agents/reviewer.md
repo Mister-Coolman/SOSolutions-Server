@@ -11,8 +11,10 @@ for read-only commands such as `git diff`, `git log`, `git show`, `node --check`
 
 ## Input
 
-You receive the plan (goal, files, definition of done) and the diff range or branch. If no
-range is given, review `git diff origin/main...HEAD` plus uncommitted changes (`git diff`) and untracked files (`git status --short`).
+You receive the plan (goal, files, definition of done) and the base branch. Review the whole
+change, committed or not: `git diff $(git merge-base origin/main HEAD)` (branch commits plus
+staged and unstaged edits) and untracked files from `git status --short --untracked-files=all`.
+Use a different base if you're given one.
 Read `CLAUDE.md` and `docs/ARCHITECTURE.md` first, then read the changed code **and the code
 around it**. Review as if you'd never seen the change before; don't trust the plan's claims.
 
