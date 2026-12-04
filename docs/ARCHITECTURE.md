@@ -57,10 +57,15 @@ iOS app ──POST /end-call──────────► server ──goodb
 WebSocket messages to the app (`type`):
 
 - `transcription` (`transcript`, `isFinal`, `confidence`, `role`, `callSid`)
-- `speaking` (`state`: `start`, `stop`, `error`). `error` carries `target`, plus `error` (a
-  `/speak` failure) or `reason: announcement-failed` and the `text` that didn't play (Twilio
-  `announcement-fail`, or Twilio rejected a queued item); the app clears its banner on any
-  `error` and marks the matching reply bubble "Not delivered" on `announcement-failed`
+- `speaking` (`state`: `start`, `stop`, `error`). `start` carries the `text` now playing; an
+  item finished without error when the next `start` or a `stop` arrives. `error` carries
+  `target` and `text`, plus `error` (a `/speak` failure, also reported by its HTTP status) or
+  `reason: announcement-failed` for text that was accepted but never played: Twilio
+  `announcement-fail`, Twilio rejected a queued item, the intro couldn't be made or played
+  (its text holds the caller's location), or `/end-call` dropped it from the queue
+  (`detail: dropped-at-hang-up`). The app clears its banner on any `error`, marks the
+  matching reply bubble "Not delivered" on `announcement-failed`, and resends the location
+  when the intro failed
 - `call-status` (Twilio `CallStatus`, see Sharp edges)
 - `conference` (Twilio `StatusCallbackEvent`)
 - `server` (`event`: `registered`, `app-ws-connected`, `stream-started`; the app ignores
@@ -155,6 +160,9 @@ credentials, use the scenario harness.
   `enqueueTts` throws so its request can report it; a *queued* item that Twilio rejects
   (its request already got 200) is reported over the WebSocket instead, like
   `announcement-fail` (`speaking` error, plus `call-ending` `tts-failed` for the goodbye).
+  The intro has no request waiting on it, so `playIntroMessage` reports its own failures the
+  same way; and anything that got 200 but is dropped (`/end-call` clearing the queue) must be
+  reported too, or the app shows it as delivered.
 - **Twilio signs the exact URL.** `PUBLIC_BASE_URL` must match the domain in the TwiML App
   and callbacks, or every webhook gets 403.
 - **Rate limits are per IP and in memory.** `/start-session` allows 5/min, which also limits

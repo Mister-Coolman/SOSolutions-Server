@@ -567,6 +567,79 @@ const scenarios = {
     ];
   },
 
+  async 'intro-synthesis-failure-is-reported'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567', location: '1 Main St Albany NY' });
+    const app = await s.appSocket('s1');
+    s.stub({ failTts: 1 });
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro synthesis fails
+    await sleep(200);
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [[err && err.text.includes('1 Main St Albany NY'), `app told the intro failed: ${err ? 'yes, with its text' : 'nothing'}`]];
+  },
+
+  async 'intro-rejected-at-once-is-reported'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567', location: '1 Main St Albany NY' });
+    const app = await s.appSocket('s1');
+    s.stub({ failAnnounce: 1 });
+    await sleep(50);
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // Twilio rejects the intro
+    await sleep(200);
+    const errs = app.messages.filter((m) => m.type === 'speaking' && m.state === 'error' && m.reason === 'announcement-failed');
+    app.ws.close();
+    return [
+      [errs.length === 1 && errs[0].text.includes('1 Main St Albany NY'), `app told the intro failed (${errs.length} report(s))`],
+    ];
+  },
+
+  async 'hang-up-reports-dropped-replies'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    s.stub({ inConf: ['CF1:CA_callee'] });
+    const one = await s.post('/speak', { sessionId: 's1', text: 'one' }); // queued behind the intro
+    await s.post('/end-call', { sessionId: 's1' }); // drops 'one', queues the goodbye
+    await sleep(150);
+    const err = app.messages.find((m) => m.type === 'speaking' && m.state === 'error' && m.text === 'one');
+    app.ws.close();
+    return [
+      [one.status === 200, `'one' accepted (queued) -> ${one.status}`],
+      [err && err.reason === 'announcement-failed', `app told 'one' was dropped: ${err ? err.detail : 'nothing'}`],
+    ];
+  },
+
+  async 'reply-rejected-at-once-is-reported-before-next-starts'(s) {
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const app = await s.appSocket('s1');
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee'); // intro plays
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee'); // intro done, queue idle
+    await sleep(100);
+    s.stub({ inConf: ['CF1:CA_callee'], failAnnounce: 1 });
+    await sleep(50);
+    // 'one' plays at once and Twilio rejects it; 'two' arrives meanwhile and is queued.
+    const [one, two] = await Promise.all([
+      s.post('/speak', { sessionId: 's1', text: 'one' }),
+      sleep(5).then(() => s.post('/speak', { sessionId: 's1', text: 'two' })),
+    ]);
+    await sleep(150);
+    const seq = app.messages.filter((m) => m.type === 'speaking' && (m.text === 'one' || m.text === 'two'))
+      .map((m) => `${m.state}:${m.text}`);
+    app.ws.close();
+    const errOne = seq.indexOf('error:one');
+    const startTwo = seq.indexOf('start:two');
+    return [
+      [one.status >= 500 && two.status === 200, `/speak one -> ${one.status}, two -> ${two.status}`],
+      [errOne >= 0 && (startTwo < 0 || errOne < startTwo), `'one' failed before 'two' started: ${seq.join(', ')}`],
+    ];
+  },
+
   async 'late-end-after-fallback-is-not-credited-to-next-item'(s) {
     s.stub({ fallbackMs: 400 }); // the intro's end never arrives in time
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
