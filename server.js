@@ -1029,8 +1029,10 @@ async function drainTtsQueue(session, { caller = null } = {}) {
         return { item, error: err };
       }
     }
-    // Skip failed item and try the next one
-    drainTtsQueue(session).catch(e => console.error('drainTtsQueue retry error:', e.message));
+    // Skip failed item and try the next one. For the caller's own item, only after the
+    // caller has reported it: the app takes the next 'start' to mean this one played.
+    const next = () => drainTtsQueue(session).catch(e => console.error('drainTtsQueue retry error:', e.message));
+    if (item === caller) setImmediate(next); else next();
     return { item, error: err };
   }
   return { item };
@@ -1095,15 +1097,26 @@ async function playIntroMessage(session) {
 
   const text = parts.join(' ');
 
-  const { announceUrl, playMs } = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
+  try {
+    const { announceUrl, playMs } = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
 
-  await enqueueTts(session, {
-    announceUrl,
-    playMs,
-    targetCallSids: [session.calleeCallSid],
-    text,
-    target: 'callee',
-  });
+    await enqueueTts(session, {
+      announceUrl,
+      playMs,
+      targetCallSids: [session.calleeCallSid],
+      text,
+      target: 'callee',
+    });
+  } catch (err) {
+    // Synthesis failed, or Twilio rejected it as it started. No request is waiting on
+    // the intro, so tell the app: it carries the caller's location, which the app then
+    // sends as a reply. (Same shape as a reply Twilio couldn't play.)
+    notifyApp(session, {
+      type: 'speaking', state: 'error', sessionId: session.sessionId,
+      target: 'callee', text, reason: 'announcement-failed', ts: nowIso(),
+    });
+    throw err;
+  }
 
   console.log(`Intro message enqueued for session ${session.sessionId}`);
 }
@@ -1423,6 +1436,7 @@ app.post('/speak', requireClientAuth, async (req, res) => {
       state: 'error',
       sessionId,
       target,
+      text, // no reason: the HTTP error reports it; the text says which reply stopped
       error: err.message,
       ts: nowIso(),
     });
@@ -1456,9 +1470,18 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
   }
 
   // Drop any pending TTS items — the user is leaving, only the goodbye matters.
+  // Their requests already got 200: tell the app each one was never played.
   if (session.ttsQueue.length > 0) {
     console.log(`[end-call] Dropping ${session.ttsQueue.length} queued TTS items for session ${sessionId}`);
+    const dropped = session.ttsQueue;
     session.ttsQueue = [];
+    for (const item of dropped) {
+      notifyApp(session, {
+        type: 'speaking', state: 'error', sessionId,
+        target: item.target || 'callee', text: item.text || '',
+        reason: 'announcement-failed', detail: 'dropped-at-hang-up', ts: nowIso(),
+      });
+    }
   }
 
   let text = 'The caller is ending the call.';

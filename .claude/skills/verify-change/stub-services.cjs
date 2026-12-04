@@ -9,6 +9,7 @@
 //   { participantStatus: 's' }    -> status Twilio reports for those participants (default 'connected')
 //   { failAnnounce: n }           -> reject the next n announceUrl updates (Twilio 5xx)
 //   { createDelayMs: n }          -> delay calls.create (a slow dial to the dispatcher)
+//   { failTts: n }                -> fail the next n ElevenLabs requests (HTTP 500)
 //   { fallbackMs: n }             -> fallback timer of n ms for items started from now on (0 = default)
 const Module = require('module');
 const http = require('http');
@@ -29,6 +30,7 @@ let fetchDelayMs = 0;
 let participantStatus = 'connected';
 let failAnnounce = 0;
 let createDelayMs = 0;
+let failTts = 0;
 
 const originalLoad = Module._load;
 Module._load = function (request) {
@@ -88,6 +90,10 @@ const realFetch = global.fetch;
 global.fetch = async (url, opts) => {
   if (String(url).includes('api.elevenlabs.io')) {
     events.push(['tts', JSON.parse(opts.body).text]);
+    if (failTts > 0) {
+      failTts--;
+      return new Response('stub failure', { status: 500 });
+    }
     return new Response(Buffer.from('ID3-fake-mp3'), { status: 200 });
   }
   return realFetch(url, opts);
@@ -101,6 +107,7 @@ process.on('message', (msg) => {
     if (typeof msg.participantStatus === 'string') participantStatus = msg.participantStatus;
     if (typeof msg.failAnnounce === 'number') failAnnounce = msg.failAnnounce;
     if (typeof msg.createDelayMs === 'number') createDelayMs = msg.createDelayMs;
+    if (typeof msg.failTts === 'number') failTts = msg.failTts;
     // Shortens drainTtsQueue's fallback timer for items started from now on (0 = default).
     if (typeof msg.fallbackMs === 'number') process.env.TTS_FALLBACK_MS = msg.fallbackMs ? String(msg.fallbackMs) : '';
   }
