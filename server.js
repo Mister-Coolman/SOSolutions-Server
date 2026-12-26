@@ -19,7 +19,9 @@ const imageJson = express.json({ limit: '20mb' });
 app.use((req, res, next) => (req.path === '/fireworks/chat' ? imageJson : smallJson)(req, res, next));
 
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
+// Twilio media frames and app messages are small; the ws default (100 MB) is not.
+const WS_MAX_PAYLOAD = 64 * 1024;
+const wss = new WebSocket.Server({ server, maxPayload: WS_MAX_PAYLOAD, verifyClient: verifyWsUpgrade });
 
 const ACCOUNT_SID = process.env.TWILIO_ACCOUNT_SID;
 const AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
@@ -111,6 +113,35 @@ function requireTwilioSignature(req, res, next) {
     return res.sendStatus(403);
   }
   next();
+}
+
+// Twilio signs the Media Streams WebSocket handshake: the <Stream> url, no params.
+function isValidMediaStreamSignature(req) {
+  if (SKIP_TWILIO_SIGNATURE_VALIDATION) return true;
+  const signature = req.headers['x-twilio-signature'];
+  if (!signature) return false;
+  const host = new URL(PUBLIC_BASE_URL).host;
+  return [`wss://${host}/media-stream`, `https://${host}/media-stream`].some((url) =>
+    twilio.validateRequest(AUTH_TOKEN, signature, url, {})
+  );
+}
+
+const MAX_MEDIA_STREAMS = 20;
+const MEDIA_STREAM_START_TIMEOUT_MS = 10_000;
+let openMediaStreams = 0;
+
+function verifyWsUpgrade({ req }) {
+  const pathname = new URL(req.url, 'http://localhost').pathname;
+  if (pathname !== '/media-stream') return true;
+  if (openMediaStreams >= MAX_MEDIA_STREAMS) {
+    console.warn('Rejected media stream: too many open streams');
+    return false;
+  }
+  if (!isValidMediaStreamSignature(req)) {
+    console.warn('Rejected media stream with invalid Twilio signature');
+    return false;
+  }
+  return true;
 }
 
 function rateLimit({ windowMs, max }) {
@@ -579,6 +610,14 @@ wss.on('connection', (ws, req) => {
     let role = null;
     let deepgramLive = null;
     let deepgramStarted = false;
+    let started = false;
+
+    openMediaStreams++;
+    // A stream that never sends a valid start is not Twilio's: drop it.
+    const startTimer = setTimeout(() => {
+      if (!started) ws.close(1008, 'No valid start');
+    }, MEDIA_STREAM_START_TIMEOUT_MS);
+    startTimer.unref();
 
     async function startDeepgram() {
       if (deepgramStarted) return;
@@ -601,25 +640,37 @@ wss.on('connection', (ws, req) => {
 
       switch (msg.event) {
         case 'start': {
-            streamSid = msg.start?.streamSid || null;
-            callSid = msg.start?.callSid || null;
-          
+            if (started) return;
             const params = msg.start?.customParameters || {};
-            sessionId = params.sessionId || null;
-            role = params.role || null;
-          
-            if (!callSid) {
-              console.error('Missing callSid in Twilio start event');
+            const startCallSid = msg.start?.callSid || null;
+            const startSessionId = typeof params.sessionId === 'string' ? params.sessionId : null;
+            const candidate = startSessionId ? sessions[startSessionId] : null;
+
+            // Only the stream /twiml/callee-join asked Twilio to open: an existing session
+            // with that leg dialed, its per-session token, and the dialed leg's CallSid.
+            const authorized =
+              !!candidate &&
+              !!startCallSid &&
+              params.role === 'callee' &&
+              !!candidate.streamToken &&
+              safeEqual(params.token, candidate.streamToken) &&
+              (candidate.dialPending || !!candidate.calleeCallSid) &&
+              (!candidate.calleeCallSid || candidate.calleeCallSid === startCallSid);
+            if (!authorized) {
+              console.warn('Rejected unauthenticated media stream start');
+              ws.close(1008, 'Unauthorized');
               return;
             }
-          
-            // Ignore stray streams that are not the callee transcription leg
-            if (!sessionId || role !== 'callee') {
-              console.log(`Ignoring non-callee or untagged media stream ${callSid}`);
-              return;
-            }
-          
-            const session = getOrCreateSession(sessionId);
+
+            started = true;
+            clearTimeout(startTimer);
+            streamSid = msg.start?.streamSid || null;
+            callSid = startCallSid;
+            sessionId = startSessionId;
+            role = 'callee';
+
+            const session = candidate;
+            session.lastActivityAt = Date.now();
             session.streams[callSid] = { ws, streamSid, role, deepgramLive: null };
             session.calleeCallSid = callSid;
           
@@ -670,6 +721,8 @@ wss.on('connection', (ws, req) => {
     });
 
     ws.on('close', () => {
+      openMediaStreams--;
+      clearTimeout(startTimer);
       try { deepgramLive?.finish(); } catch {}
       if (sessionId && callSid && sessions[sessionId]?.streams?.[callSid]) {
         delete sessions[sessionId].streams[callSid];
@@ -915,6 +968,9 @@ app.post('/twiml/callee-join', requireTwilioSignature, (req, res) => {
   });
   stream.parameter({ name: 'sessionId', value: sessionId });
   stream.parameter({ name: 'role', value: 'callee' });
+  // /media-stream only accepts a start carrying this; it reaches Twilio in signed-webhook TwiML.
+  if (!session.streamToken) session.streamToken = crypto.randomBytes(32).toString('base64url');
+  stream.parameter({ name: 'token', value: session.streamToken });
 
   const dial = twiml.dial();
   dial.conference(

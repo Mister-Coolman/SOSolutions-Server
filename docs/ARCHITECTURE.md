@@ -90,6 +90,7 @@ The app's handler is `handleWebSocketMessage` in the client's
 | `conferenceEnded` | `conference-end` (matching `ConferenceSid`) | The app's conference is over; `/start-session` cancels a dial that returns after this |
 | `abandonedLegs` | `drainTtsQueue` fallback timer; cleared per leg by the next item on it or an event on a leg nothing waits on | CallSids whose announcement was given up on while it may still be playing |
 | `lastActivityAt` | `getOrCreateSession` | Used by the idle sweep |
+| `streamToken` | `/twiml/callee-join` (random, once per session) | Sent to Twilio as the `<Stream>` `token` parameter; `/media-stream` closes any `start` without it |
 
 ## Tests and verification
 
@@ -129,6 +130,10 @@ credentials, use the scenario harness.
     A `conference-end` for a different `ConferenceSid` is ignored.
   - Twilio participant lookups are deduplicated and throttled (2 s); `/end-call` passes
     `force` so it never trusts a lookup that started before it.
+- **`/media-stream` is authenticated per session.** The upgrade needs Twilio's signature
+  (over `wss://<PUBLIC_BASE_URL host>/media-stream`, no params), and `start` must name an
+  existing session (never `getOrCreateSession`), carry its `streamToken`, and match its
+  dialed `calleeCallSid`. A new `<Stream>` must pass the `token` parameter or it is dropped.
 - **Announcements, not `<Say>`.** Updating the live call's TwiML kills the media stream and
   transcription. Speak only through conference announcements (README explains why).
 - **Conference status events:** `statusCallbackEvent` accepts only `start end join leave mute

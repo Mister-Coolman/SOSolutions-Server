@@ -751,6 +751,48 @@ const scenarios = {
     ];
   },
 
+  async 'media-stream-requires-session-token'(s) {
+    const port = new URL(s.base).port;
+    // Resolves with the close code, or 'open' if the server kept the socket after `start`.
+    const stream = (start, extra) => new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/media-stream`);
+      ws.on('error', () => {});
+      ws.on('close', (code) => resolve(code));
+      ws.on('open', () => {
+        if (extra) ws.send(extra);
+        ws.send(JSON.stringify({ event: 'start', start }));
+        setTimeout(() => { if (ws.readyState === WebSocket.OPEN) { resolve('open'); ws.close(); } }, 300);
+      });
+    });
+    const start = (sessionId, callSid, token) => ({
+      streamSid: 'MZ1', callSid, customParameters: { sessionId, role: 'callee', ...(token ? { token } : {}) },
+    });
+    const before = await s.sessions();
+    const forgedNew = await stream(start('made-up', 'CA_evil'));
+    const afterForged = await s.sessions();
+    const oversized = await stream(start('made-up-2', 'CA_evil'), 'x'.repeat(200 * 1024));
+
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const twiml = await (await s.twilio('/twiml/callee-join?sessionId=s1', { CallSid: 'CA_callee' })).text();
+    const token = (/name="token" value="([^"]+)"/.exec(twiml) || [])[1];
+    const noToken = await stream(start('s1', 'CA_evil'));
+    const wrongToken = await stream(start('s1', 'CA_evil', 'guess'));
+    const otherLeg = await stream(start('s1', 'CA_evil', token));
+    const info = await (await fetch(`${s.base}/sessions/s1`, { headers: { 'x-app-key': APP_KEY } })).json();
+    const legit = await stream(start('s1', 'CA_callee', token));
+    return [
+      [forgedNew === 1008, `start for an unknown session -> ${forgedNew} (expect 1008)`],
+      [afterForged === before, `sessions before/after forged start: ${before}/${afterForged}`],
+      [oversized === 1009, `200 KB message -> ${oversized} (expect 1009)`],
+      [!!token && token.length >= 40, 'callee-join TwiML carries a stream token'],
+      [noToken === 1008 && wrongToken === 1008, `known session, no/wrong token -> ${noToken}/${wrongToken}`],
+      [otherLeg === 1008, `right token, other CallSid -> ${otherLeg}`],
+      [info.calleeCallSid === 'CA_callee' && !Object.keys(info.streams).length,
+        `calleeCallSid ${info.calleeCallSid}, streams ${Object.keys(info.streams)}`],
+      [legit === 'open', `Twilio's own start -> ${legit}`],
+    ];
+  },
+
   async 'hangup-rechecks-after-stale-lookup'(s) {
     s.stub({ inConf: [], fetchDelayMs: 400 });
     await s.post('/start-session', { sessionId: 's1', to: '+15551234567', callerNumber: '+15559876543' });
