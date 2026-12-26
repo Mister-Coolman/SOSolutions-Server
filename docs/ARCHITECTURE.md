@@ -31,7 +31,7 @@ approximate start lines in brackets. The first rows are unmarked code above the 
 | App Attest endpoints (≈713) | `/attest/challenge`, `/attest/register`, `/attest/session` | Only registered when `APPLE_TEAM_ID` + `APP_BUNDLE_ID` are set |
 | Session bootstrap (≈781) | `POST /start-session` | Dials the dispatcher (outbound PSTN leg) |
 | TwiML endpoints (≈823) | `/twiml/app-join`, `/twiml/callee-join` | Conference joins; callee leg starts the media stream |
-| TTS queue (≈893) | `drainTtsQueue`, `enqueueTts`, `synthesizeToAnnounceUrl` | ElevenLabs synthesis, one announcement at a time |
+| TTS queue (≈893) | `drainTtsQueue`, `enqueueTts`, `normalizeForSpeech`, `synthesizeToAnnounceUrl` | Pre-TTS speech normalization (US street abbreviations except `St.`, directionals, digit-spaced phone numbers, negative coordinates), ElevenLabs synthesis (with slower/higher-stability `voice_settings` for intro and goodbye; defaults for `/speak`), one announcement at a time |
 | Intro message (≈994) | `playIntroMessage` | Spoken when the dispatcher joins |
 | Status callbacks (≈1021) | `POST /conference-events`, `POST /call-status` | Twilio events → session state + app notifications |
 | Conference participant controls (≈1162) | `POST /mute` | |

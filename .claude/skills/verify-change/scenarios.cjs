@@ -309,7 +309,9 @@ const scenarios = {
     await s.post('/end-call', { sessionId: 's1' });
     const late = await s.post('/speak', { sessionId: 's1', text: 'one more thing' });
     await sleep(100);
-    const goodbye = (await s.events()).some((e) => e[0] === 'tts' && /reach them back at \+15559876543/.test(e[1]));
+    const goodbye = (await s.events()).some(
+      (e) => e[0] === 'tts' && /reach them back at 1 5 5 5 9 8 7 6 5 4 3\. Again, 1 5 5 5 9 8 7 6 5 4 3\./.test(e[1])
+    );
     return [
       [ok.status === 200, `reply after answer -> ${ok.status}`],
       [late.status === 409, `reply during goodbye -> ${late.status}`],
@@ -809,6 +811,52 @@ const scenarios = {
     const goodbye = ev.some((e) => e[0] === 'tts' && /reach them back/.test(e[1]));
     app.ws.close();
     return [[!cut && goodbye, `cut off=${cut}, goodbye=${goodbye}`]];
+  },
+
+  async 'speech-normalization-and-voice-settings'(s) {
+    await s.post('/start-session', {
+      sessionId: 's1',
+      to: '+15551234567',
+      callerNumber: '+15559876543',
+      location: '123 N. Oak Dr., Apt. 4B, Hartford, CT',
+    });
+    await s.conf('s1', 'CF1', 'participant-join', 'app-s1', 'CA_app');
+    await s.conf('s1', 'CF1', 'participant-join', 'callee-s1', 'CA_callee');
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee');
+    await s.post('/speak', {
+      sessionId: 's1',
+      text: 'Call Dr. Smith at (555) 234-5678 near St. Mary Blvd and 100 Park Ave, coords 37.7749295, -122.4194155',
+    });
+    await sleep(150);
+    await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee');
+    await s.post('/end-call', { sessionId: 's1' });
+    await sleep(150);
+
+    const tts = (await s.events()).filter((e) => e[0] === 'tts');
+    const [intro, reply, goodbye] = tts;
+    const isClear = (vs) => vs && vs.stability === 0.75 && vs.similarity_boost === 0.75 && vs.speed === 0.9;
+    return [
+      [
+        intro && intro[1].includes('located at 123 north Oak Drive, Apartment 4B, Hartford, CT.'),
+        `intro normalized: ${intro && intro[1]}`,
+      ],
+      [intro && isClear(intro[2]), `intro voice_settings: ${JSON.stringify(intro && intro[2])}`],
+      [
+        reply &&
+          reply[1].includes('Call Dr. Smith at 5 5 5 2 3 4 5 6 7 8') &&
+          reply[1].includes('near St. Mary Boulevard and 100 Park Avenue') &&
+          reply[1].includes('coords 37.7749295, negative 122.4194155'),
+        `reply normalized: ${reply && reply[1]}`,
+      ],
+      [reply && reply[2] === null, `reply voice_settings omitted: ${JSON.stringify(reply && reply[2])}`],
+      [
+        goodbye &&
+          goodbye[1].includes('You can reach them back at 1 5 5 5 9 8 7 6 5 4 3. Again, 1 5 5 5 9 8 7 6 5 4 3.'),
+        `goodbye normalized & repeated: ${goodbye && goodbye[1]}`,
+      ],
+      [goodbye && isClear(goodbye[2]), `goodbye voice_settings: ${JSON.stringify(goodbye && goodbye[2])}`],
+    ];
   },
 };
 

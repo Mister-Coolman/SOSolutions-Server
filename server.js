@@ -1103,7 +1103,79 @@ async function enqueueTts(session, item) {
   if (result?.item === item && result.error) throw result.error;
 }
 
-async function synthesizeToAnnounceUrl(text, voiceId) {
+const CLEAR_SPEECH_SETTINGS = { stability: 0.75, similarity_boost: 0.75, speed: 0.9 };
+const DIRECTIONALS = { N: 'north', S: 'south', E: 'east', W: 'west' };
+
+// Conservative pre-TTS normalization so ElevenLabs speaks addresses, callback
+// numbers, and coordinates clearly. Leaves "St."/"St" alone (ambiguous with
+// "Saint") so ElevenLabs handles it in context.
+function normalizeForSpeech(text) {
+  if (typeof text !== 'string' || !text) return text;
+
+  let out = text;
+
+  // Leading minus before numbers (safety net for coordinates like -122.4194).
+  out = out.replace(/(^|[\s,(])-(\d)/g, '$1negative $2');
+
+  // Phone-number-like digit sequences (7+ digits, including hyphenated,
+  // parenthesized, dotted NANP, or E.164 formats) -> spaced digits.
+  // Excludes decimals (e.g. 37.7749295) and alphanumeric tokens.
+  out = out.replace(
+    /(?<![\w-]|\d\.)(?:(?:\+?\d{1,3}[\s-]?)?(?:\(\d{3}\)[\s-]?|\d{3}[\s-])\d{3}[\s-]?\d{4}|(?:\+?\d{1,3}\.)?\d{3}\.\d{3}\.\d{4}|\d{3}-\d{4}|\+?\d{7,15})(?![\w-]|\.\d)/g,
+    (match) => match.replace(/\D/g, '').split('').join(' ')
+  );
+
+  // Pre-directional after a street number: "123 N. Main" -> "123 north Main".
+  out = out.replace(
+    /(\b\d+\s+)([NSEW])\.?(?=\s+[A-Za-z0-9])/g,
+    (_, prefix, dir) => `${prefix}${DIRECTIONALS[dir]}`
+  );
+
+  // Unit abbreviation before a number, #unit, or single-letter unit: "Apt. 4B" -> "Apartment 4B".
+  out = out.replace(/\bApt\.?(?=\s+(?:#?\d|[A-Z]\b))/gi, 'Apartment');
+
+  // Unambiguous US street suffixes. Consumes a trailing period before a comma,
+  // another period, or a lowercase word, while preserving a sentence-ending period.
+  // "Ct" is matched case-sensitively (not all-caps "CT", which is Connecticut).
+  const suffixMap = [
+    [/\bAve(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Avenue'],
+    [/\bBlvd(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Boulevard'],
+    [/\bRd(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Road'],
+    [/\bLn(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Lane'],
+    [/\b[Cc]t(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/g, 'Court'],
+  ];
+  for (const [pattern, replacement] of suffixMap) {
+    out = out.replace(pattern, replacement);
+  }
+
+  // "Dr." / "Dr" -> "Drive" only in unambiguous street-address positions:
+  // after a street number + 1-4 street words, or before a comma / end-of-string.
+  // Avoids expanding titles like "Dr. Smith".
+  out = out.replace(
+    /(\b\d+\s+(?:[A-Za-z0-9']+\s+){1,4})Dr(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi,
+    '$1Drive'
+  );
+  out = out.replace(
+    /(\b[A-Za-z][A-Za-z0-9']+\s+)Dr(?:\.(?=\s*,|\.|(?:\s+[a-z])|$))?(?=\s*,|$)/gi,
+    '$1Drive'
+  );
+
+  // Post-directional after a street suffix: "123 Oak Drive W." -> "123 Oak Drive west."
+  out = out.replace(
+    /(\b(?:Street|St\.?|Avenue|Boulevard|Drive|Road|Lane|Court|Way|Place|Pl\.?|Parkway|Pkwy\.?)\s+)([NSEW])(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s*,|\s*\.|\s+[A-Z]|$)/g,
+    (_, prefix, dir) => `${prefix}${DIRECTIONALS[dir]}`
+  );
+
+  return out;
+}
+
+async function synthesizeToAnnounceUrl(text, voiceId, voiceSettings = null) {
+  const normalizedText = normalizeForSpeech(text);
+  const payload = { text: normalizedText, model_id: 'eleven_multilingual_v2' };
+  if (voiceSettings && Object.keys(voiceSettings).length > 0) {
+    payload.voice_settings = voiceSettings;
+  }
+
   const elevenRes = await fetch(
     // mp3_44100_128 is the default; it's explicit because playMs below assumes 128 kbit/s.
     `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}?output_format=mp3_44100_128`,
@@ -1114,7 +1186,7 @@ async function synthesizeToAnnounceUrl(text, voiceId) {
         'Content-Type': 'application/json',
         Accept: 'audio/mpeg',
       },
-      body: JSON.stringify({ text, model_id: 'eleven_multilingual_v2' }),
+      body: JSON.stringify(payload),
     }
   );
 
@@ -1154,7 +1226,11 @@ async function playIntroMessage(session) {
   const text = parts.join(' ');
 
   try {
-    const { announceUrl, playMs } = await synthesizeToAnnounceUrl(text, ELEVENLABS_VOICE_ID);
+    const { announceUrl, playMs } = await synthesizeToAnnounceUrl(
+      text,
+      ELEVENLABS_VOICE_ID,
+      CLEAR_SPEECH_SETTINGS
+    );
 
     await enqueueTts(session, {
       announceUrl,
@@ -1542,11 +1618,15 @@ app.post('/end-call', requireClientAuth, async (req, res) => {
 
   let text = 'The caller is ending the call.';
   if (session.callerNumber) {
-    text += ` You can reach them back at ${session.callerNumber}.`;
+    text += ` You can reach them back at ${session.callerNumber}. Again, ${session.callerNumber}.`;
   }
 
   try {
-    const { announceUrl, playMs } = await synthesizeToAnnounceUrl(text, ELEVENLABS_GOODBYE_VOICE_ID);
+    const { announceUrl, playMs } = await synthesizeToAnnounceUrl(
+      text,
+      ELEVENLABS_GOODBYE_VOICE_ID,
+      CLEAR_SPEECH_SETTINGS
+    );
 
     await enqueueTts(session, {
       announceUrl,
