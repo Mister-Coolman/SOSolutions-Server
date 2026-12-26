@@ -94,9 +94,9 @@ prevents the leading audio from being clipped as the announcement starts.
 | Path | Direction | Purpose |
 | --- | --- | --- |
 | `/app?sessionId=…` | Client ↔ server | Transcripts, call status, conference and speaking events |
-| `/media-stream` | Twilio → server | Dispatcher audio, forwarded to Deepgram |
+| `/media-stream` | Twilio → server | Dispatcher audio, forwarded to Deepgram. Requires a valid `X-Twilio-Signature` on the upgrade and a `start` whose `token` parameter matches the one `/twiml/callee-join` issued for that session; anything else is closed |
 
-Both are kept alive with a 20-second ping/pong heartbeat; unresponsive sockets are terminated.
+Both are kept alive with a 20-second ping/pong heartbeat; unresponsive sockets are terminated. Messages over 64 KB close the socket, and at most 20 media streams may be open at once.
 
 ## Security
 
