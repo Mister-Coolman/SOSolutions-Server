@@ -1126,8 +1126,9 @@ function normalizeForSpeech(text) {
   );
 
   // Pre-directional after a street number: "123 N. Main" -> "123 north Main".
+  // Excludes lettered street names like "123 E St NW" (immediately followed by a street suffix).
   out = out.replace(
-    /(\b\d+\s+)([NSEW])\.?(?=\s+[A-Za-z0-9])/g,
+    /(\b\d+[ \t]+)([NSEW])\.?(?=[ \t]+(?!(?:St\.?|Street|Ave\.?|Avenue|Blvd\.?|Boulevard|Rd\.?|Road|Ln\.?|Lane|Ct\.?|Court|Dr\.?|Drive|Pl\.?|Place|Way|Pkwy\.?|Parkway)\b)[A-Za-z0-9])/g,
     (_, prefix, dir) => `${prefix}${DIRECTIONALS[dir]}`
   );
 
