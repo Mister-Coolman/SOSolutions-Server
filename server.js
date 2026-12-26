@@ -1123,7 +1123,7 @@ function normalizeForSpeech(text) {
   // explicit "+" or "1-" country-code prefix so preceding numbers (e.g. "Floor 2")
   // aren't merged into the phone number. Excludes decimals and alphanumeric tokens.
   out = out.replace(
-    /(?<![\w-]|\d\.)(?:(?:\+\d{1,3}[ \t-]?|1-)?(?:\(\d{3}\)[ \t-]?|\d{3}[ \t-])\d{3}[ \t-]?\d{4}|(?:\+?\d{1,3}\.)?\d{3}\.\d{3}\.\d{4}|\d{3}-\d{4}|\+?\d{7,15})(?![\w-]|\.\d)/g,
+    /(?<![\w-]|\d\.)(?:(?:\+\d{1,3}[ \t-]?|1-?)?(?:\(\d{3}\)[ \t-]?|\d{3}[ \t-])\d{3}[ \t-]?\d{4}|(?:\+?\d{1,3}\.)?\d{3}\.\d{3}\.\d{4}|\d{3}-\d{4}|\+?\d{7,15})(?![\w-]|\.\d)/g,
     (match) => match.replace(/\D/g, '').split('').join(' ')
   );
 
