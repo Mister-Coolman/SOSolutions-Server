@@ -1137,28 +1137,26 @@ function normalizeForSpeech(text) {
 
   // Unambiguous US street suffixes. Consumes a trailing period before a comma,
   // another period, or a lowercase word, while preserving a sentence-ending period.
-  // "Ct" is matched case-sensitively (not all-caps "CT", which is Connecticut).
   const suffixMap = [
     [/\bAve(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Avenue'],
     [/\bBlvd(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Boulevard'],
     [/\bRd(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Road'],
     [/\bLn(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Lane'],
-    [/\b[Cc]t(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/g, 'Court'],
   ];
   for (const [pattern, replacement] of suffixMap) {
     out = out.replace(pattern, replacement);
   }
 
-  // "Dr." / "Dr" -> "Drive" only in unambiguous street-address positions:
-  // after a street number + 1-4 street words, or before a comma / end-of-string.
-  // Avoids expanding titles like "Dr. Smith".
+  // "Dr." / "Dr" -> "Drive" and "Ct." / "Ct" -> "Court" only after a street
+  // number + street name, avoiding titles/medical terms ("Call my Dr.", "ct scan")
+  // and the state abbreviation "CT".
   out = out.replace(
-    /(\b\d+\s+(?:[A-Za-z0-9']+\s+){1,4})Dr(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi,
+    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Dr(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi,
     '$1Drive'
   );
   out = out.replace(
-    /(\b[A-Za-z][A-Za-z0-9']+\s+)Dr(?:\.(?=\s*,|\.|(?:\s+[a-z])|$))?(?=\s*,|$)/gi,
-    '$1Drive'
+    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Ct(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/g,
+    '$1Court'
   );
 
   // Post-directional after a street suffix: "123 Oak Drive W." -> "123 Oak Drive west."
