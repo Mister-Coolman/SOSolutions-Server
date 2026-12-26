@@ -1119,9 +1119,11 @@ function normalizeForSpeech(text) {
 
   // Phone-number-like digit sequences (7+ digits, including hyphenated,
   // parenthesized, dotted NANP, or E.164 formats) -> spaced digits.
-  // Excludes decimals (e.g. 37.7749295) and alphanumeric tokens.
+  // Uses horizontal whitespace only (never crosses newlines) and requires an
+  // explicit "+" or "1-" country-code prefix so preceding numbers (e.g. "Floor 2")
+  // aren't merged into the phone number. Excludes decimals and alphanumeric tokens.
   out = out.replace(
-    /(?<![\w-]|\d\.)(?:(?:\+?\d{1,3}[\s-]?)?(?:\(\d{3}\)[\s-]?|\d{3}[\s-])\d{3}[\s-]?\d{4}|(?:\+?\d{1,3}\.)?\d{3}\.\d{3}\.\d{4}|\d{3}-\d{4}|\+?\d{7,15})(?![\w-]|\.\d)/g,
+    /(?<![\w-]|\d\.)(?:(?:\+\d{1,3}[ \t-]?|1-)?(?:\(\d{3}\)[ \t-]?|\d{3}[ \t-])\d{3}[ \t-]?\d{4}|(?:\+?\d{1,3}\.)?\d{3}\.\d{3}\.\d{4}|\d{3}-\d{4}|\+?\d{7,15})(?![\w-]|\.\d)/g,
     (match) => match.replace(/\D/g, '').split('').join(' ')
   );
 
@@ -1135,13 +1137,13 @@ function normalizeForSpeech(text) {
   // Unit abbreviation before a number, #unit, or single-letter unit: "Apt. 4B" -> "Apartment 4B".
   out = out.replace(/\bApt\.?(?=\s+(?:#?\d|[A-Z]\b))/gi, 'Apartment');
 
-  // Unambiguous US street suffixes. Consumes a trailing period before a comma,
-  // another period, or a lowercase word, while preserving a sentence-ending period.
+  // Unambiguous US street suffixes. Consumes a trailing period before a comma or
+  // another period, while preserving a sentence-ending period.
   const suffixMap = [
-    [/\bAve(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Avenue'],
-    [/\bBlvd(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Boulevard'],
-    [/\bRd(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Road'],
-    [/\bLn(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi, 'Lane'],
+    [/\bAve(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/gi, 'Avenue'],
+    [/\bBlvd(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/gi, 'Boulevard'],
+    [/\bRd(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/gi, 'Road'],
+    [/\bLn(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/gi, 'Lane'],
   ];
   for (const [pattern, replacement] of suffixMap) {
     out = out.replace(pattern, replacement);
@@ -1151,17 +1153,17 @@ function normalizeForSpeech(text) {
   // number + street name, avoiding titles/medical terms ("Call my Dr.", "ct scan")
   // and the state abbreviation "CT".
   out = out.replace(
-    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Dr(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/gi,
+    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Dr(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/gi,
     '$1Drive'
   );
   out = out.replace(
-    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Ct(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s|[.,]|$)/g,
+    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Ct(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/g,
     '$1Court'
   );
 
   // Post-directional after a street suffix: "123 Oak Drive W." -> "123 Oak Drive west."
   out = out.replace(
-    /(\b(?:Street|St\.?|Avenue|Boulevard|Drive|Road|Lane|Court|Way|Place|Pl\.?|Parkway|Pkwy\.?)\s+)([NSEW])(?:\.(?=\s*,|\.|(?:\s+[a-z])))?(?=\s*,|\s*\.|\s+[A-Z]|$)/g,
+    /(\b(?:Street|St\.?|Avenue|Boulevard|Drive|Road|Lane|Court|Way|Place|Pl\.?|Parkway|Pkwy\.?)[ \t]+)([NSEW])(?:\.(?=\s*,|\.))?(?=\s*,|\s*\.|[ \t]+[A-Z]|$)/g,
     (_, prefix, dir) => `${prefix}${DIRECTIONALS[dir]}`
   );
 

@@ -826,7 +826,7 @@ const scenarios = {
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee');
     await s.post('/speak', {
       sessionId: 's1',
-      text: 'Call Dr. Smith at (555) 234-5678 near St. Mary Blvd and 100 Park Ave, coords 37.7749295, -122.4194155',
+      text: 'Floor 2\n(555) 234-5678 near 123 E St NW, St. Mary Blvd, 100 Park Ave. Call my Dr. for a ct scan, coords 37.7749295, -122.4194155',
     });
     await sleep(150);
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee');
@@ -844,9 +844,9 @@ const scenarios = {
       [intro && isClear(intro[2]), `intro voice_settings: ${JSON.stringify(intro && intro[2])}`],
       [
         reply &&
-          reply[1].includes('Call Dr. Smith at 5 5 5 2 3 4 5 6 7 8') &&
-          reply[1].includes('near St. Mary Boulevard and 100 Park Avenue') &&
-          reply[1].includes('coords 37.7749295, negative 122.4194155'),
+          reply[1].includes('Floor 2\n5 5 5 2 3 4 5 6 7 8') &&
+          reply[1].includes('near 123 E St NW, St. Mary Boulevard, 100 Park Avenue.') &&
+          reply[1].includes('Call my Dr. for a ct scan, coords 37.7749295, negative 122.4194155'),
         `reply normalized: ${reply && reply[1]}`,
       ],
       [reply && reply[2] === null, `reply voice_settings omitted: ${JSON.stringify(reply && reply[2])}`],
