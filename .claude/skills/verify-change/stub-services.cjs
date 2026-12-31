@@ -89,7 +89,8 @@ Module._load = function (request) {
 const realFetch = global.fetch;
 global.fetch = async (url, opts) => {
   if (String(url).includes('api.elevenlabs.io')) {
-    events.push(['tts', JSON.parse(opts.body).text]);
+    const payload = JSON.parse(opts.body);
+    events.push(['tts', payload.text, payload.voice_settings || null]);
     if (failTts > 0) {
       failTts--;
       return new Response('stub failure', { status: 500 });
