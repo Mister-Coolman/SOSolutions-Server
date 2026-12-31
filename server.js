@@ -131,7 +131,12 @@ const MEDIA_STREAM_START_TIMEOUT_MS = 10_000;
 let openMediaStreams = 0;
 
 function verifyWsUpgrade({ req }) {
-  const pathname = new URL(req.url, 'http://localhost').pathname;
+  let pathname;
+  try {
+    pathname = new URL(req.url, 'http://localhost').pathname;
+  } catch {
+    return false;
+  }
   if (pathname !== '/media-stream') return true;
   if (openMediaStreams >= MAX_MEDIA_STREAMS) {
     console.warn('Rejected media stream: too many open streams');
@@ -531,7 +536,13 @@ function scheduleTtsFileDelete(filePath, delayMs = 10 * 60 * 1000) {
 wss.on('connection', (ws, req) => {
   setupHeartbeat(ws);
 
-  const url = new URL(req.url, 'http://localhost');
+  let url;
+  try {
+    url = new URL(req.url, 'http://localhost');
+  } catch {
+    ws.close(1008);
+    return;
+  }
   const pathname = url.pathname || '/';
 
   // App WebSocket: ws://host/app?sessionId=...
@@ -1150,14 +1161,15 @@ function normalizeForSpeech(text) {
   }
 
   // "Dr." / "Dr" -> "Drive" and "Ct." / "Ct" -> "Court" only after a street
-  // number + street name, avoiding titles/medical terms ("Call my Dr.", "ct scan")
-  // and the state abbreviation "CT".
+  // number + street name and followed by a comma, period, digit, or end of
+  // string — avoiding titles/names ("Call my Dr.", "2 pills Dr. Smith"),
+  // medical terms ("3 ct scans"), and the state abbreviation "CT".
   out = out.replace(
-    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Dr(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/gi,
+    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Dr(?:\.(?=\s*,|\.)|(?=\.(?:[ \t]+\d|\s*$)|\s*,|[ \t]+\d|\s*$))/gi,
     '$1Drive'
   );
   out = out.replace(
-    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Ct(?:\.(?=\s*,|\.))?(?=\s|[.,]|$)/g,
+    /(\b\d+[ \t]+(?:[A-Za-z0-9']+[ \t]+){1,4})Ct(?:\.(?=\s*,|\.)|(?=\.(?:[ \t]+\d|\s*$)|\s*,|[ \t]+\d|\s*$))/g,
     '$1Court'
   );
 

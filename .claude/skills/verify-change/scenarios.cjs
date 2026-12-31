@@ -826,7 +826,7 @@ const scenarios = {
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee');
     await s.post('/speak', {
       sessionId: 's1',
-      text: 'Floor 2\n(555) 234-5678 or 1(800) 555-0199 or 1800-555-0199 near 123 E St NW, St. Mary Blvd, 100 Park Ave. Call my Dr. for a ct scan, coords 37.7749295, -122.4194155',
+      text: 'Floor 2\n(555) 234-5678 or 1(800) 555-0199 or 1800-555-0199 near 123 E St NW, St. Mary Blvd, 100 Park Ave. Call my Dr. for 3 ct scans. I took 2 pills Dr. Smith gave me, coords 37.7749295, -122.4194155',
     });
     await sleep(150);
     await s.conf('s1', 'CF1', 'announcement-end', 'callee-s1', 'CA_callee');
@@ -846,7 +846,7 @@ const scenarios = {
         reply &&
           reply[1].includes('Floor 2\n5 5 5 2 3 4 5 6 7 8 or 1 8 0 0 5 5 5 0 1 9 9 or 1 8 0 0 5 5 5 0 1 9 9') &&
           reply[1].includes('near 123 E St NW, St. Mary Boulevard, 100 Park Avenue.') &&
-          reply[1].includes('Call my Dr. for a ct scan, coords 37.7749295, negative 122.4194155'),
+          reply[1].includes('Call my Dr. for 3 ct scans. I took 2 pills Dr. Smith gave me, coords 37.7749295, negative 122.4194155'),
         `reply normalized: ${reply && reply[1]}`,
       ],
       [reply && reply[2] === null, `reply voice_settings omitted: ${JSON.stringify(reply && reply[2])}`],
@@ -856,6 +856,21 @@ const scenarios = {
         `goodbye normalized & repeated: ${goodbye && goodbye[1]}`,
       ],
       [goodbye && isClear(goodbye[2]), `goodbye voice_settings: ${JSON.stringify(goodbye && goodbye[2])}`],
+    ];
+  },
+
+  async 'malformed-ws-url-rejected-without-crash'(s) {
+    const port = new URL(s.base).port;
+    const outcome = await new Promise((resolve) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}//`);
+      ws.once('open', () => { ws.close(); resolve('open'); });
+      ws.once('unexpected-response', (_req, res) => resolve(`rejected:${res.statusCode}`));
+      ws.once('error', (err) => resolve(`error:${err.message}`));
+    });
+    const health = await fetch(`${s.base}/health`);
+    return [
+      [outcome === 'rejected:401', `WS upgrade with path // -> ${outcome} (expect rejected:401)`],
+      [health.status === 200, `server still alive: GET /health -> ${health.status}`],
     ];
   },
 };
