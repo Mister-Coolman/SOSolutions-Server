@@ -31,6 +31,7 @@ let participantStatus = 'connected';
 let failAnnounce = 0;
 let createDelayMs = 0;
 let failTts = 0;
+let fireworksContent = null;
 
 const originalLoad = Module._load;
 Module._load = function (request) {
@@ -44,7 +45,7 @@ Module._load = function (request) {
             choices: [
               {
                 message: {
-                  content: [
+                  content: fireworksContent ?? [
                     '1. One person seated on floor with visible bleeding on left forearm.',
                     '2. Broken glass scattered on kitchen floor near an overturned chair.',
                     '3. Injured person on kitchen floor surrounded by broken glass.',
@@ -134,6 +135,7 @@ process.on('message', (msg) => {
     if (typeof msg.failAnnounce === 'number') failAnnounce = msg.failAnnounce;
     if (typeof msg.createDelayMs === 'number') createDelayMs = msg.createDelayMs;
     if (typeof msg.failTts === 'number') failTts = msg.failTts;
+    if ('fireworksContent' in msg) fireworksContent = msg.fireworksContent;
     // Shortens drainTtsQueue's fallback timer for items started from now on (0 = default).
     if (typeof msg.fallbackMs === 'number') process.env.TTS_FALLBACK_MS = msg.fallbackMs ? String(msg.fallbackMs) : '';
   }

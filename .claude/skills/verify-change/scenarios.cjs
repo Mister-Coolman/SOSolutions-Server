@@ -941,6 +941,26 @@ const scenarios = {
       [fwCalls.length === 0, `no Fireworks calls made: ${fwCalls.length}`],
     ];
   },
+
+  async 'fireworks-preserves-counts-and-focus-slots'(s) {
+    const img = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
+    // Unnumbered descriptions starting with a count must keep the count and all lines.
+    s.stub({ fireworksContent: '2 people on sidewalk.\nSmoke near doorway.\nTwo people outside smoky building.' });
+    const r1 = await s.post('/fireworks/chat', { image: img });
+    const b1 = await r1.json();
+
+    // Missing numbered item 1 must keep item 2 as "Surroundings & dangers" and 3 as "Summary".
+    s.stub({ fireworksContent: '2. Broken glass on floor.\n3. Kitchen floor covered in glass.' });
+    const r2 = await s.post('/fireworks/chat', { image: img });
+    const b2 = await r2.json();
+
+    return [
+      [b1.descriptions?.length === 3, `unnumbered count kept all 3: ${b1.descriptions?.length}`],
+      [b1.descriptions?.[0]?.text === 'AI photo description: 2 people on sidewalk.', `count preserved: ${b1.descriptions?.[0]?.text}`],
+      [b2.descriptions?.length === 2, `partial numbered kept 2: ${b2.descriptions?.length}`],
+      [b2.descriptions?.[0]?.focus === 'Surroundings & dangers' && b2.descriptions?.[1]?.focus === 'Summary', `focus slots preserved: ${b2.descriptions?.map((d) => d.focus).join(', ')}`],
+    ];
+  },
 };
 
 (async () => {

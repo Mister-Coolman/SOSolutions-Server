@@ -1782,21 +1782,34 @@ function parsePhotoDescriptions(text) {
     .map((line) => line.trim())
     .filter(Boolean);
 
-  const numbered = lines.filter((line) => /^\d+[.)\s]/.test(line));
-  const source = numbered.length > 0 ? numbered : lines;
+  // Require explicit list punctuation (e.g. "1. " or "2) ") so unnumbered lines
+  // starting with a count like "2 people on floor" are never stripped or dropped.
+  const numberedRe = /^([1-3])[.)]\s+(.*)$/;
+  const numberedEntries = [];
+  for (const line of lines) {
+    const match = line.match(numberedRe);
+    if (match) {
+      numberedEntries.push({ slot: Number(match[1]) - 1, raw: match[2] });
+    }
+  }
 
-  return source
-    .map((line) =>
-      line
-        .replace(/^\d+[.)\s]+\s*/, '')
+  const entries =
+    numberedEntries.length > 0
+      ? numberedEntries
+      : lines.slice(0, 3).map((raw, idx) => ({ slot: idx, raw }));
+
+  return entries
+    .map(({ slot, raw }) => ({
+      slot,
+      desc: raw
         .replace(/^\*\*(.+?)\*\*\s*/, '$1 ')
         .replace(/^AI photo description:\s*/i, '')
-        .trim()
-    )
-    .filter(Boolean)
+        .trim(),
+    }))
+    .filter(({ desc }) => Boolean(desc))
     .slice(0, 3)
-    .map((desc, idx) => ({
-      focus: PHOTO_FOCUS_LABELS[idx] || `Option ${idx + 1}`,
+    .map(({ slot, desc }) => ({
+      focus: PHOTO_FOCUS_LABELS[slot] || `Option ${slot + 1}`,
       text: `${PHOTO_DISCLAIMER}${desc}`,
     }));
 }
