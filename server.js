@@ -480,13 +480,27 @@ function createAudioRingBuffer(maxBytes = DEEPGRAM_BUFFER_MAX_BYTES) {
   };
 }
 
-function closeDeepgram(dg) {
+const DEEPGRAM_CLOSE_GRACE_MS = 2000;
+
+function closeDeepgram(dg, { graceful = false } = {}) {
   if (!dg) return;
-  try {
-    if (typeof dg.sendCloseStream === 'function') {
+  if (graceful && typeof dg.sendCloseStream === 'function') {
+    try {
       dg.sendCloseStream({ type: 'CloseStream' });
-    }
-  } catch {}
+      // Allow Deepgram to flush final transcripts and close on its own; force-close if it stalls.
+      const forceTimer = setTimeout(() => {
+        try {
+          if (typeof dg.close === 'function') {
+            dg.close();
+          } else if (typeof dg.finish === 'function') {
+            dg.finish();
+          }
+        } catch {}
+      }, DEEPGRAM_CLOSE_GRACE_MS);
+      forceTimer.unref();
+      return;
+    } catch {}
+  }
   try {
     if (typeof dg.close === 'function') {
       dg.close();
@@ -774,9 +788,10 @@ wss.on('connection', (ws, req) => {
       }
       audioBuffer.clear();
       const dg = deepgramLive;
+      const wasReady = deepgramReady;
       deepgramLive = null;
       deepgramReady = false;
-      closeDeepgram(dg);
+      closeDeepgram(dg, { graceful: wasReady });
       if (sessionId && callSid && sessions[sessionId]?.streams?.[callSid]?.ws === ws) {
         delete sessions[sessionId].streams[callSid];
         cleanupSessionIfEmpty(sessionId);

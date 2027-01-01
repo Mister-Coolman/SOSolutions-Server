@@ -901,12 +901,18 @@ const scenarios = {
     const paused = app.messages.some((m) => m.type === 'captions-status' && m.status === 'paused');
     const transcript = app.messages.find((m) => m.type === 'transcription' && m.transcript === '911 what is your emergency');
     mediaWs.send(JSON.stringify({ event: 'stop' }));
+    await sleep(30);
+    // Final transcript flushed by Deepgram after CloseStream must still reach the app.
+    s.stub({ dgTranscript: 'stay on the line' });
+    await sleep(50);
+    const finalTranscript = app.messages.find((m) => m.type === 'transcription' && m.transcript === 'stay on the line');
     mediaWs.close();
     app.ws.close();
     return [
       [mediaFrames.join(',') === 'first,words,here', `buffered frames flushed in order: ${mediaFrames.join(',')}`],
       [!paused, `no captions-status paused during normal initial open (paused=${paused})`],
       [!!transcript && transcript.isFinal === true, `transcript delivered to app: ${transcript ? transcript.transcript : 'none'}`],
+      [!!finalTranscript, `final transcript after stop delivered: ${finalTranscript ? finalTranscript.transcript : 'none'}`],
     ];
   },
 
