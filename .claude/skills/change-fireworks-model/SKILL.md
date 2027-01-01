@@ -13,15 +13,16 @@ the request side).
 
 | Piece | Repo / location |
 | --- | --- |
-| Model name | App: `SOSolutions/Camera Testing/FireworksService.swift`, `modelName` |
-| Prompt, `max_tokens`, `temperature`, reasoning params | App: same file, `requestBody` |
-| Parsing to 3 suggestions + AI disclaimer | App: `FireworksService.parseDescriptions` |
-| Auth, rate limit, upstream call | Server: `POST /fireworks/chat` |
+| Model name | Server: `server.js`, `FIREWORKS_PHOTO_MODEL` (overridable via env var) |
+| Prompt, `max_tokens`, `temperature`, reasoning params | Server: `server.js`, `FIREWORKS_PHOTO_PROMPT` & `buildFireworksPhotoRequest` |
+| Parsing to 3 focused suggestions + `"AI photo description:"` disclaimer | Server: `server.js`, `parsePhotoDescriptions` |
+| Auth, rate limit, upstream call, legacy `{ messages }` compat | Server: `POST /fireworks/chat` |
 | Removing `reasoning_content` / `reasoning` / `thinking` from responses | Server: `stripReasoningFromResponse` |
+| Sending the base64 image & rendering the 3 suggestions | App: `SOSolutions/Camera Testing/FireworksService.swift`, `SOSolutions/Chat/ChatViewTest.swift` |
 
-The server passes the request body through untouched, so **model and request-parameter
-changes are app changes** and ship with an app release. Server changes are only needed for
-response sanitizing.
+Model, prompt, request parameters, and the `"AI photo description:"` disclaimer all live on
+the server, so **model and prompt changes are server-only** and take effect immediately on
+deploy without an app release. Any client-supplied prompt or model is ignored.
 
 ## Steps
 

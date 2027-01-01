@@ -1682,16 +1682,160 @@ app.get('/tts-twiml/:file', (req, res) => {
   res.type('text/xml').send(xml);
 });
 
-// -------------------- Fireworks passthrough --------------------
+// -------------------- Fireworks photo descriptions --------------------
 /*
- * Proxies chat completions to Fireworks. The client controls reasoning
- * parameters on the request side (so per-model overrides like Qwen3's
- * enable_thinking pass through untouched). The server sanitizes the
- * *response* by removing reasoning_content / thinking traces so the client
- * only ever sees the final answer in `content`.
+ * Generates three short, distinct photo descriptions for a 911 dispatcher via
+ * Fireworks AI. Model selection, prompt, sampling parameters, and the
+ * "AI photo description:" disclaimer are all enforced server-side; any custom
+ * prompt or model sent by the client is ignored.
+ *
+ * Accepts `{ image: "data:image/...;base64,..." }` (or raw base64) and,
+ * temporarily for older app versions, extracts only the base64 image data URL
+ * from a legacy `{ messages: [...] }` payload.
  *
  * Reference: https://docs.fireworks.ai/getting-started/quickstart
  */
+
+const FIREWORKS_PHOTO_MODEL =
+  process.env.FIREWORKS_PHOTO_MODEL || 'accounts/fireworks/models/deepseek-v4p1-flash';
+const FIREWORKS_PHOTO_MAX_TOKENS = 250;
+const FIREWORKS_PHOTO_TEMPERATURE = 0.2;
+const PHOTO_DISCLAIMER = 'AI photo description: ';
+const PHOTO_FOCUS_LABELS = [
+  'Person & injuries',
+  'Surroundings & dangers',
+  'Summary',
+];
+
+const FIREWORKS_PHOTO_PROMPT = [
+  'You help a deaf or hard-of-hearing caller describe a photo to a 911 dispatcher. Describe ONLY what is directly visible in the image. Never guess, diagnose, or invent details (such as wound depth, causes, or unseen objects). If something is unclear or you are unsure, say you are unsure.',
+  '',
+  'Return ONLY a numbered list of exactly three descriptions, each strictly under 20 words, with these distinct focuses:',
+  '1. Person and visible injuries: describe any visible person, posture, bleeding, or surface injuries (say if no person or injury is visible).',
+  '2. Surroundings and dangers: describe the setting, hazards, obstacles, smoke, fire, vehicles, or weapons (say if no clear danger is visible).',
+  '3. Overall summary: one brief sentence summarizing the main scene for a 911 dispatcher.',
+  '',
+  'Do not include category labels, markdown, or extra text before or after the 3 numbered lines.',
+].join('\n');
+
+const DATA_IMAGE_URL_RE = /^data:image\/(?:jpeg|jpg|png|webp|gif|heic);base64,[A-Za-z0-9+/=\s]+$/i;
+const RAW_BASE64_RE = /^[A-Za-z0-9+/=\s]+$/;
+
+function normalizeImageDataUrl(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (DATA_IMAGE_URL_RE.test(trimmed)) return trimmed;
+  if (!trimmed.includes(':') && RAW_BASE64_RE.test(trimmed)) {
+    return `data:image/jpeg;base64,${trimmed}`;
+  }
+  return null;
+}
+
+function extractImageFromRequest(body) {
+  if (!body || typeof body !== 'object') return null;
+
+  if (typeof body.image === 'string') {
+    const imageUrl = normalizeImageDataUrl(body.image);
+    return imageUrl ? { imageUrl, isLegacy: false } : null;
+  }
+
+  // Temporary compatibility with older app builds that send an OpenAI-style
+  // messages array: extract only the base64 image and ignore all other fields.
+  if (Array.isArray(body.messages)) {
+    for (const msg of body.messages) {
+      if (!Array.isArray(msg?.content)) continue;
+      for (const part of msg.content) {
+        if (part?.type === 'image_url' && typeof part.image_url?.url === 'string') {
+          const imageUrl = normalizeImageDataUrl(part.image_url.url);
+          if (imageUrl) return { imageUrl, isLegacy: true };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function buildFireworksPhotoRequest(imageUrl) {
+  return {
+    model: FIREWORKS_PHOTO_MODEL,
+    max_tokens: FIREWORKS_PHOTO_MAX_TOKENS,
+    temperature: FIREWORKS_PHOTO_TEMPERATURE,
+    reasoning_effort: 'none',
+    messages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: FIREWORKS_PHOTO_PROMPT },
+          { type: 'image_url', image_url: { url: imageUrl } },
+        ],
+      },
+    ],
+  };
+}
+
+function parsePhotoDescriptions(text, { includeDisclaimer = true } = {}) {
+  if (typeof text !== 'string') return [];
+  const lines = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const cleanDesc = (raw) =>
+    raw
+      .replace(/^\*\*(.+?)\*\*\s*/, '$1 ')
+      .replace(/^AI photo description:\s*/i, '')
+      .trim();
+
+  // 1. Prefer explicit numbered list items ("1. ", "2) ", compact "2.Text" or "1)2 people",
+  //    without matching decimals like "1.5 meters" or counts like "2 people").
+  const numberedRe = /^([1-3])(?:\.(?=\s|[^\d])|\))\s*(.*)$/;
+  const bulletRe = /^[-*•]\s+(.*)$/;
+  const numberedEntries = [];
+  const bulletEntries = [];
+  const plainLines = [];
+  for (const line of lines) {
+    const numMatch = line.match(numberedRe);
+    if (numMatch) {
+      const desc = cleanDesc(numMatch[2]);
+      if (desc) numberedEntries.push({ slot: Number(numMatch[1]) - 1, desc });
+      continue;
+    }
+    const bulletMatch = line.match(bulletRe);
+    if (bulletMatch) {
+      const desc = cleanDesc(bulletMatch[1]);
+      if (desc) bulletEntries.push(desc);
+      continue;
+    }
+    plainLines.push(line);
+  }
+
+  let entries;
+  if (numberedEntries.length > 0) {
+    const hasDistinctSlots =
+      new Set(numberedEntries.map((e) => e.slot)).size === numberedEntries.length;
+    entries = numberedEntries.slice(0, 3).map((e, idx) => ({
+      slot: hasDistinctSlots ? e.slot : idx,
+      desc: e.desc,
+    }));
+  } else if (bulletEntries.length > 0) {
+    // Bulleted reply (e.g. "Here are three descriptions:\n- ...\n- ...\n- ..."):
+    // using only the bullet lines skips any intro line and strips bullet marks.
+    entries = bulletEntries.slice(0, 3).map((desc, idx) => ({ slot: idx, desc }));
+  } else {
+    const cleaned = plainLines.map(cleanDesc).filter(Boolean);
+    const withoutIntro =
+      cleaned.length > 3 && cleaned[0].endsWith(':') ? cleaned.slice(1) : cleaned;
+    entries = withoutIntro.slice(0, 3).map((desc, idx) => ({ slot: idx, desc }));
+  }
+
+  const prefix = includeDisclaimer ? PHOTO_DISCLAIMER : '';
+  return entries.map(({ slot, desc }) => ({
+    focus: PHOTO_FOCUS_LABELS[slot] || `Option ${slot + 1}`,
+    text: `${prefix}${desc}`,
+  }));
+}
 
 const REASONING_RESPONSE_FIELDS = [
   'reasoning_content',  // Kimi, Qwen3 — chain-of-thought trace
@@ -1733,20 +1877,46 @@ function stripReasoningFromResponse(data) {
 }
 
 app.post('/fireworks/chat', requireClientAuth, fireworksLimiter, async (req, res) => {
+  const extracted = extractImageFromRequest(req.body);
+  if (!extracted) {
+    return res.status(400).json({ error: 'Valid base64 image is required' });
+  }
+
   try {
+    const fireworksBody = buildFireworksPhotoRequest(extracted.imageUrl);
     const response = await axios.post(
       'https://api.fireworks.ai/inference/v1/chat/completions',
-      req.body,
+      fireworksBody,
       {
         headers: {
           Authorization: `Bearer ${FIREWORKS_API_KEY}`,
           'Content-Type': 'application/json',
         },
+        timeout: 55_000,
       }
     );
 
     const sanitized = stripReasoningFromResponse(response.data);
-    res.json(sanitized);
+    const rawContent = sanitized?.choices?.[0]?.message?.content || '';
+    // Legacy app builds prepend their own AI disclaimer client-side; omit the
+    // server prefix for legacy `{ messages }` requests so dispatchers don't hear it twice.
+    const descriptions = parsePhotoDescriptions(rawContent, {
+      includeDisclaimer: !extracted.isLegacy,
+    });
+    if (descriptions.length === 0) {
+      return res.status(502).json({ error: 'Empty photo description response' });
+    }
+
+    if (extracted.isLegacy) {
+      const legacyContent = descriptions
+        .map((item, idx) => `${idx + 1}. ${item.text}`)
+        .join('\n');
+      return res.json({
+        choices: [{ message: { content: legacyContent } }],
+      });
+    }
+
+    res.json({ descriptions });
   } catch (err) {
     console.error('Fireworks error:', err.response?.data || err.message);
     res.status(err.response?.status || 500).json({

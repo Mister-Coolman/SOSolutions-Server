@@ -31,10 +31,36 @@ let participantStatus = 'connected';
 let failAnnounce = 0;
 let createDelayMs = 0;
 let failTts = 0;
+let fireworksContent = null;
 
 const originalLoad = Module._load;
 Module._load = function (request) {
   const mod = originalLoad.apply(this, arguments);
+  if (request === 'axios') {
+    const stubPost = async (url, data, config) => {
+      if (String(url).includes('api.fireworks.ai')) {
+        events.push(['fireworks', data]);
+        return {
+          data: {
+            choices: [
+              {
+                message: {
+                  content: fireworksContent ?? [
+                    '1. One person seated on floor with visible bleeding on left forearm.',
+                    '2. Broken glass scattered on kitchen floor near an overturned chair.',
+                    '3. Injured person on kitchen floor surrounded by broken glass.',
+                  ].join('\n'),
+                  reasoning_content: 'internal trace that must be stripped',
+                },
+              },
+            ],
+          },
+        };
+      }
+      return mod.post(url, data, config);
+    };
+    return Object.assign(function (...args) { return mod.apply(this, args); }, mod, { post: stubPost });
+  }
   if (request !== 'twilio') return mod;
 
   const fakeTwilio = function () {
@@ -109,6 +135,7 @@ process.on('message', (msg) => {
     if (typeof msg.failAnnounce === 'number') failAnnounce = msg.failAnnounce;
     if (typeof msg.createDelayMs === 'number') createDelayMs = msg.createDelayMs;
     if (typeof msg.failTts === 'number') failTts = msg.failTts;
+    if ('fireworksContent' in msg) fireworksContent = msg.fireworksContent;
     // Shortens drainTtsQueue's fallback timer for items started from now on (0 = default).
     if (typeof msg.fallbackMs === 'number') process.env.TTS_FALLBACK_MS = msg.fallbackMs ? String(msg.fallbackMs) : '';
   }
