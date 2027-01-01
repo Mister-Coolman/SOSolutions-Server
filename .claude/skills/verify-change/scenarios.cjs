@@ -873,6 +873,153 @@ const scenarios = {
       [health.status === 200, `server still alive: GET /health -> ${health.status}`],
     ];
   },
+
+  async 'deepgram-buffers-initial-audio-before-open'(s) {
+    const port = new URL(s.base).port;
+    s.stub({ dgOpenDelayMs: 250 });
+    const app = await s.appSocket('s1');
+    app.register();
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const twiml = await (await s.twilio('/twiml/callee-join?sessionId=s1', { CallSid: 'CA_callee' })).text();
+    const token = (/name="token" value="([^"]+)"/.exec(twiml) || [])[1];
+
+    const mediaWs = new WebSocket(`ws://127.0.0.1:${port}/media-stream`);
+    await new Promise((r, j) => { mediaWs.once('open', r); mediaWs.once('error', j); });
+    mediaWs.send(JSON.stringify({
+      event: 'start',
+      start: { streamSid: 'MZ1', callSid: 'CA_callee', customParameters: { sessionId: 's1', role: 'callee', token } },
+    }));
+    // Send audio immediately while Deepgram waitForOpen() is still pending.
+    for (const chunk of ['first', 'words', 'here']) {
+      mediaWs.send(JSON.stringify({ event: 'media', media: { payload: Buffer.from(chunk).toString('base64') } }));
+    }
+    await sleep(400);
+    s.stub({ dgTranscript: '911 what is your emergency' });
+    await sleep(100);
+
+    const mediaFrames = (await s.events()).filter((e) => e[0] === 'dg.media').map((e) => e[3]);
+    const paused = app.messages.some((m) => m.type === 'captions-status' && m.status === 'paused');
+    const transcript = app.messages.find((m) => m.type === 'transcription' && m.transcript === '911 what is your emergency');
+    mediaWs.send(JSON.stringify({ event: 'stop' }));
+    mediaWs.close();
+    app.ws.close();
+    return [
+      [mediaFrames.join(',') === 'first,words,here', `buffered frames flushed in order: ${mediaFrames.join(',')}`],
+      [!paused, `no captions-status paused during normal initial open (paused=${paused})`],
+      [!!transcript && transcript.isFinal === true, `transcript delivered to app: ${transcript ? transcript.transcript : 'none'}`],
+    ];
+  },
+
+  async 'deepgram-reconnects-mid-call-and-flushes-buffer'(s) {
+    const port = new URL(s.base).port;
+    s.stub({ dgReconnectBaseMs: 50 });
+    const app = await s.appSocket('s1');
+    app.register();
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const twiml = await (await s.twilio('/twiml/callee-join?sessionId=s1', { CallSid: 'CA_callee' })).text();
+    const token = (/name="token" value="([^"]+)"/.exec(twiml) || [])[1];
+
+    const mediaWs = new WebSocket(`ws://127.0.0.1:${port}/media-stream`);
+    await new Promise((r, j) => { mediaWs.once('open', r); mediaWs.once('error', j); });
+    mediaWs.send(JSON.stringify({
+      event: 'start',
+      start: { streamSid: 'MZ1', callSid: 'CA_callee', customParameters: { sessionId: 's1', role: 'callee', token } },
+    }));
+    await sleep(100);
+    mediaWs.send(JSON.stringify({ event: 'media', media: { payload: Buffer.from('before-drop').toString('base64') } }));
+    await sleep(50);
+
+    // Drop Deepgram mid-call; fail the first retry to exercise backoff, then succeed.
+    s.stub({ dgFailConnect: 1, dgDrop: true });
+    await sleep(30);
+    mediaWs.send(JSON.stringify({ event: 'media', media: { payload: Buffer.from('gap-1').toString('base64') } }));
+    mediaWs.send(JSON.stringify({ event: 'media', media: { payload: Buffer.from('gap-2').toString('base64') } }));
+
+    // Wait for backoff retry 1 (50ms, fails) + retry 2 (100ms, succeeds).
+    await sleep(350);
+    mediaWs.send(JSON.stringify({ event: 'media', media: { payload: Buffer.from('after-reconnect').toString('base64') } }));
+    await sleep(50);
+    s.stub({ dgTranscript: 'help is on the way' });
+    await sleep(100);
+
+    const ev = await s.events();
+    const opens = ev.filter((e) => e[0] === 'dg.open').map((e) => e[1]);
+    const mediaByConn = ev.filter((e) => e[0] === 'dg.media').map((e) => `${e[1]}:${e[3]}`);
+    const statuses = app.messages.filter((m) => m.type === 'captions-status').map((m) => m.status);
+    const transcript = app.messages.find((m) => m.type === 'transcription' && m.transcript === 'help is on the way');
+    mediaWs.send(JSON.stringify({ event: 'stop' }));
+    mediaWs.close();
+    app.ws.close();
+    const secondConn = opens[1];
+    return [
+      [opens.length === 2, `Deepgram opened twice (initial + reconnect): ${opens.join(',')}`],
+      [statuses.join(',') === 'paused,active', `captions-status sequence: ${statuses.join(',')}`],
+      [
+        mediaByConn.join(',') === `1:before-drop,${secondConn}:gap-1,${secondConn}:gap-2,${secondConn}:after-reconnect`,
+        `frames delivered without loss: ${mediaByConn.join(',')}`,
+      ],
+      [!!transcript, `captions resumed after reconnect: ${transcript ? transcript.transcript : 'none'}`],
+    ];
+  },
+
+  async 'deepgram-ring-buffer-bounded-to-5s'(s) {
+    const port = new URL(s.base).port;
+    s.stub({ dgOpenDelayMs: 300 });
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const twiml = await (await s.twilio('/twiml/callee-join?sessionId=s1', { CallSid: 'CA_callee' })).text();
+    const token = (/name="token" value="([^"]+)"/.exec(twiml) || [])[1];
+
+    const mediaWs = new WebSocket(`ws://127.0.0.1:${port}/media-stream`);
+    await new Promise((r, j) => { mediaWs.once('open', r); mediaWs.once('error', j); });
+    mediaWs.send(JSON.stringify({
+      event: 'start',
+      start: { streamSid: 'MZ1', callSid: 'CA_callee', customParameters: { sessionId: 's1', role: 'callee', token } },
+    }));
+    // Send 60 x 1000-byte frames (60 KB > 40 KB 5-second cap) before Deepgram opens.
+    for (let i = 0; i < 60; i++) {
+      const buf = Buffer.alloc(1000, 0x7f);
+      buf.write(`f${String(i).padStart(2, '0')}`, 0, 'utf8');
+      mediaWs.send(JSON.stringify({ event: 'media', media: { payload: buf.toString('base64') } }));
+    }
+    await sleep(450);
+
+    const frames = (await s.events()).filter((e) => e[0] === 'dg.media');
+    const totalBytes = frames.reduce((sum, e) => sum + e[2], 0);
+    const firstTag = frames[0] ? frames[0][3].slice(0, 3) : 'none';
+    const lastTag = frames[frames.length - 1] ? frames[frames.length - 1][3].slice(0, 3) : 'none';
+    mediaWs.send(JSON.stringify({ event: 'stop' }));
+    mediaWs.close();
+    return [
+      [totalBytes === 40000, `buffered bytes capped at 40000 (got ${totalBytes})`],
+      [firstTag === 'f20' && lastTag === 'f59', `oldest evicted, newest kept: ${firstTag}..${lastTag}`],
+    ];
+  },
+
+  async 'deepgram-stops-reconnecting-when-call-ends'(s) {
+    const port = new URL(s.base).port;
+    s.stub({ dgReconnectBaseMs: 40, dgFailConnect: 10 });
+    await s.post('/start-session', { sessionId: 's1', to: '+15551234567' });
+    const twiml = await (await s.twilio('/twiml/callee-join?sessionId=s1', { CallSid: 'CA_callee' })).text();
+    const token = (/name="token" value="([^"]+)"/.exec(twiml) || [])[1];
+
+    const mediaWs = new WebSocket(`ws://127.0.0.1:${port}/media-stream`);
+    await new Promise((r, j) => { mediaWs.once('open', r); mediaWs.once('error', j); });
+    mediaWs.send(JSON.stringify({
+      event: 'start',
+      start: { streamSid: 'MZ1', callSid: 'CA_callee', customParameters: { sessionId: 's1', role: 'callee', token } },
+    }));
+    await sleep(100); // initial attempt failed and reconnect timer is active
+    mediaWs.send(JSON.stringify({ event: 'stop' }));
+    mediaWs.close();
+    await sleep(50);
+    const createsAtStop = (await s.events()).filter((e) => e[0] === 'dg.create').length;
+    await sleep(250);
+    const createsLater = (await s.events()).filter((e) => e[0] === 'dg.create').length;
+    return [
+      [createsAtStop >= 1, `at least one attempt before stop (${createsAtStop})`],
+      [createsLater === createsAtStop, `no reconnect attempts after stream stopped (${createsAtStop} -> ${createsLater})`],
+    ];
+  },
 };
 
 (async () => {
