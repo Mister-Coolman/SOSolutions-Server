@@ -510,6 +510,20 @@ async function createDeepgramConnection({ sessionId, role, callSid, onDisconnect
     reconnectAttempts: 0,
   });
 
+  // Work around @deepgram/sdk ReconnectingWebSocket._disconnect removing all
+  // listeners before calling ws.close() on a CONNECTING socket, which emits an
+  // unhandled 'error' event in `ws` and crashes Node on handshake timeout.
+  if (dg?.socket && typeof dg.socket._disconnect === 'function') {
+    const origDisconnect = dg.socket._disconnect.bind(dg.socket);
+    dg.socket._disconnect = (...args) => {
+      const rawWs = dg.socket._ws;
+      if (rawWs && typeof rawWs.on === 'function') {
+        rawWs.on('error', () => {});
+      }
+      return origDisconnect(...args);
+    };
+  }
+
   let opened = false;
   let disconnected = false;
   let rejectPendingOpen = null;
