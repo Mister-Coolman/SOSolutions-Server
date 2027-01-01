@@ -1788,13 +1788,17 @@ function parsePhotoDescriptions(text) {
       .replace(/^AI photo description:\s*/i, '')
       .trim();
 
-  // Require explicit list punctuation ("1. ", "2) ", or compact "2.Text", without
-  // matching decimals like "1.5 meters" or counts like "2 people").
-  const numberedRe = /^([1-3])[.)](?=\s|[^\d])\s*(.*)$/;
+  // Require explicit list punctuation ("1. ", "2) ", compact "2.Text" or "1)2 people",
+  // without matching decimals like "1.5 meters" or counts like "2 people").
+  const numberedRe = /^([1-3])(?:\.(?=\s|[^\d])|\))\s*(.*)$/;
   const numberedEntries = [];
+  const nonNumberedLines = [];
   for (const line of lines) {
     const match = line.match(numberedRe);
-    if (!match) continue;
+    if (!match) {
+      nonNumberedLines.push(line);
+      continue;
+    }
     const desc = cleanDesc(match[2]);
     if (desc) numberedEntries.push({ slot: Number(match[1]) - 1, desc });
   }
@@ -1808,7 +1812,7 @@ function parsePhotoDescriptions(text) {
       desc: e.desc,
     }));
   } else {
-    entries = lines
+    entries = nonNumberedLines
       .map(cleanDesc)
       .filter(Boolean)
       .slice(0, 3)
