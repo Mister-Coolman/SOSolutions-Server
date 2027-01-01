@@ -1775,7 +1775,7 @@ function buildFireworksPhotoRequest(imageUrl) {
   };
 }
 
-function parsePhotoDescriptions(text) {
+function parsePhotoDescriptions(text, { includeDisclaimer = true } = {}) {
   if (typeof text !== 'string') return [];
   const lines = text
     .split('\n')
@@ -1788,19 +1788,27 @@ function parsePhotoDescriptions(text) {
       .replace(/^AI photo description:\s*/i, '')
       .trim();
 
-  // Require explicit list punctuation ("1. ", "2) ", compact "2.Text" or "1)2 people",
-  // without matching decimals like "1.5 meters" or counts like "2 people").
+  // 1. Prefer explicit numbered list items ("1. ", "2) ", compact "2.Text" or "1)2 people",
+  //    without matching decimals like "1.5 meters" or counts like "2 people").
   const numberedRe = /^([1-3])(?:\.(?=\s|[^\d])|\))\s*(.*)$/;
+  const bulletRe = /^[-*•]\s+(.*)$/;
   const numberedEntries = [];
-  const nonNumberedLines = [];
+  const bulletEntries = [];
+  const plainLines = [];
   for (const line of lines) {
-    const match = line.match(numberedRe);
-    if (!match) {
-      nonNumberedLines.push(line);
+    const numMatch = line.match(numberedRe);
+    if (numMatch) {
+      const desc = cleanDesc(numMatch[2]);
+      if (desc) numberedEntries.push({ slot: Number(numMatch[1]) - 1, desc });
       continue;
     }
-    const desc = cleanDesc(match[2]);
-    if (desc) numberedEntries.push({ slot: Number(match[1]) - 1, desc });
+    const bulletMatch = line.match(bulletRe);
+    if (bulletMatch) {
+      const desc = cleanDesc(bulletMatch[1]);
+      if (desc) bulletEntries.push(desc);
+      continue;
+    }
+    plainLines.push(line);
   }
 
   let entries;
@@ -1811,17 +1819,21 @@ function parsePhotoDescriptions(text) {
       slot: hasDistinctSlots ? e.slot : idx,
       desc: e.desc,
     }));
+  } else if (bulletEntries.length > 0) {
+    // Bulleted reply (e.g. "Here are three descriptions:\n- ...\n- ...\n- ..."):
+    // using only the bullet lines skips any intro line and strips bullet marks.
+    entries = bulletEntries.slice(0, 3).map((desc, idx) => ({ slot: idx, desc }));
   } else {
-    entries = nonNumberedLines
-      .map(cleanDesc)
-      .filter(Boolean)
-      .slice(0, 3)
-      .map((desc, idx) => ({ slot: idx, desc }));
+    const cleaned = plainLines.map(cleanDesc).filter(Boolean);
+    const withoutIntro =
+      cleaned.length > 3 && cleaned[0].endsWith(':') ? cleaned.slice(1) : cleaned;
+    entries = withoutIntro.slice(0, 3).map((desc, idx) => ({ slot: idx, desc }));
   }
 
+  const prefix = includeDisclaimer ? PHOTO_DISCLAIMER : '';
   return entries.map(({ slot, desc }) => ({
     focus: PHOTO_FOCUS_LABELS[slot] || `Option ${slot + 1}`,
-    text: `${PHOTO_DISCLAIMER}${desc}`,
+    text: `${prefix}${desc}`,
   }));
 }
 
@@ -1886,7 +1898,11 @@ app.post('/fireworks/chat', requireClientAuth, fireworksLimiter, async (req, res
 
     const sanitized = stripReasoningFromResponse(response.data);
     const rawContent = sanitized?.choices?.[0]?.message?.content || '';
-    const descriptions = parsePhotoDescriptions(rawContent);
+    // Legacy app builds prepend their own AI disclaimer client-side; omit the
+    // server prefix for legacy `{ messages }` requests so dispatchers don't hear it twice.
+    const descriptions = parsePhotoDescriptions(rawContent, {
+      includeDisclaimer: !extracted.isLegacy,
+    });
     if (descriptions.length === 0) {
       return res.status(502).json({ error: 'Empty photo description response' });
     }

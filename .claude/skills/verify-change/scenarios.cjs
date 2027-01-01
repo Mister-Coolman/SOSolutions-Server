@@ -927,7 +927,7 @@ const scenarios = {
       [r.status === 200, `legacy POST /fireworks/chat -> ${r.status}`],
       [sent && sent.model === 'accounts/fireworks/models/deepseek-v4p1-flash', `legacy request uses server model: ${sent && sent.model}`],
       [!sentText.includes('OLD OR MALICIOUS PROMPT') && sentText.includes('under 20 words'), 'legacy custom prompt ignored'],
-      [lines.length === 3 && lines.every((l) => /^\d+\.\s+AI photo description: /.test(l)), `legacy choices format with server disclaimer: ${content}`],
+      [lines.length === 3 && lines.every((l) => /^\d+\.\s+/.test(l) && !l.includes('AI photo description:')), `legacy choices format omits duplicate server disclaimer: ${content}`],
     ];
   },
 
@@ -959,12 +959,24 @@ const scenarios = {
     const r3 = await s.post('/fireworks/chat', { image: img });
     const b3 = await r3.json();
 
+    // Intro line + bulleted descriptions must skip the intro and strip bullet marks.
+    s.stub({ fireworksContent: 'Here are three descriptions:\n- A man lying down.\n- Smoke.\n- Man in smoke.' });
+    const r4 = await s.post('/fireworks/chat', { image: img });
+    const b4 = await r4.json();
+
     return [
       [b1.descriptions?.length === 3, `unnumbered count + standalone disclaimer kept all 3: ${b1.descriptions?.length}`],
       [b1.descriptions?.[0]?.text === 'AI photo description: 2 people on sidewalk.', `count preserved: ${b1.descriptions?.[0]?.text}`],
       [b2.descriptions?.length === 2, `compact partial numbered kept 2: ${b2.descriptions?.length}`],
       [b2.descriptions?.[0]?.focus === 'Surroundings & dangers' && b2.descriptions?.[1]?.focus === 'Summary', `focus slots preserved: ${b2.descriptions?.map((d) => d.focus).join(', ')}`],
       [b3.descriptions?.map((d) => d.focus).join(',') === 'Person & injuries,Surroundings & dangers,Summary', `repeated 1. labels distinct: ${b3.descriptions?.map((d) => d.focus).join(', ')}`],
+      [
+        b4.descriptions?.length === 3 &&
+          b4.descriptions[0].text === 'AI photo description: A man lying down.' &&
+          b4.descriptions[1].text === 'AI photo description: Smoke.' &&
+          b4.descriptions[2].text === 'AI photo description: Man in smoke.',
+        `intro + bullets parsed cleanly: ${JSON.stringify(b4.descriptions?.map((d) => d.text))}`,
+      ],
     ];
   },
 };
