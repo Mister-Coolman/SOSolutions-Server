@@ -1782,36 +1782,43 @@ function parsePhotoDescriptions(text) {
     .map((line) => line.trim())
     .filter(Boolean);
 
-  // Require explicit list punctuation (e.g. "1. " or "2) ") so unnumbered lines
-  // starting with a count like "2 people on floor" are never stripped or dropped.
-  const numberedRe = /^([1-3])[.)]\s+(.*)$/;
+  const cleanDesc = (raw) =>
+    raw
+      .replace(/^\*\*(.+?)\*\*\s*/, '$1 ')
+      .replace(/^AI photo description:\s*/i, '')
+      .trim();
+
+  // Require explicit list punctuation ("1. ", "2) ", or compact "2.Text", without
+  // matching decimals like "1.5 meters" or counts like "2 people").
+  const numberedRe = /^([1-3])[.)](?=\s|[^\d])\s*(.*)$/;
   const numberedEntries = [];
   for (const line of lines) {
     const match = line.match(numberedRe);
-    if (match) {
-      numberedEntries.push({ slot: Number(match[1]) - 1, raw: match[2] });
-    }
+    if (!match) continue;
+    const desc = cleanDesc(match[2]);
+    if (desc) numberedEntries.push({ slot: Number(match[1]) - 1, desc });
   }
 
-  const entries =
-    numberedEntries.length > 0
-      ? numberedEntries
-      : lines.slice(0, 3).map((raw, idx) => ({ slot: idx, raw }));
-
-  return entries
-    .map(({ slot, raw }) => ({
-      slot,
-      desc: raw
-        .replace(/^\*\*(.+?)\*\*\s*/, '$1 ')
-        .replace(/^AI photo description:\s*/i, '')
-        .trim(),
-    }))
-    .filter(({ desc }) => Boolean(desc))
-    .slice(0, 3)
-    .map(({ slot, desc }) => ({
-      focus: PHOTO_FOCUS_LABELS[slot] || `Option ${slot + 1}`,
-      text: `${PHOTO_DISCLAIMER}${desc}`,
+  let entries;
+  if (numberedEntries.length > 0) {
+    const hasDistinctSlots =
+      new Set(numberedEntries.map((e) => e.slot)).size === numberedEntries.length;
+    entries = numberedEntries.slice(0, 3).map((e, idx) => ({
+      slot: hasDistinctSlots ? e.slot : idx,
+      desc: e.desc,
     }));
+  } else {
+    entries = lines
+      .map(cleanDesc)
+      .filter(Boolean)
+      .slice(0, 3)
+      .map((desc, idx) => ({ slot: idx, desc }));
+  }
+
+  return entries.map(({ slot, desc }) => ({
+    focus: PHOTO_FOCUS_LABELS[slot] || `Option ${slot + 1}`,
+    text: `${PHOTO_DISCLAIMER}${desc}`,
+  }));
 }
 
 const REASONING_RESPONSE_FIELDS = [

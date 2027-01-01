@@ -944,21 +944,27 @@ const scenarios = {
 
   async 'fireworks-preserves-counts-and-focus-slots'(s) {
     const img = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/';
-    // Unnumbered descriptions starting with a count must keep the count and all lines.
-    s.stub({ fireworksContent: '2 people on sidewalk.\nSmoke near doorway.\nTwo people outside smoky building.' });
+    // Unnumbered descriptions starting with a count or standalone disclaimer must keep all 3 lines.
+    s.stub({ fireworksContent: 'AI photo description:\n2 people on sidewalk.\nSmoke near doorway.\nTwo people outside smoky building.' });
     const r1 = await s.post('/fireworks/chat', { image: img });
     const b1 = await r1.json();
 
-    // Missing numbered item 1 must keep item 2 as "Surroundings & dangers" and 3 as "Summary".
-    s.stub({ fireworksContent: '2. Broken glass on floor.\n3. Kitchen floor covered in glass.' });
+    // Missing numbered item 1 + compact "2.Broken" must keep slots 2 and 3.
+    s.stub({ fireworksContent: '2.Broken glass on floor.\n3. Kitchen floor covered in glass.' });
     const r2 = await s.post('/fireworks/chat', { image: img });
     const b2 = await r2.json();
 
+    // Repeated "1." Markdown markers must still assign distinct focus labels.
+    s.stub({ fireworksContent: '1. Person seated.\n1. Smoke in hallway.\n1. Seated person in smoky hallway.' });
+    const r3 = await s.post('/fireworks/chat', { image: img });
+    const b3 = await r3.json();
+
     return [
-      [b1.descriptions?.length === 3, `unnumbered count kept all 3: ${b1.descriptions?.length}`],
+      [b1.descriptions?.length === 3, `unnumbered count + standalone disclaimer kept all 3: ${b1.descriptions?.length}`],
       [b1.descriptions?.[0]?.text === 'AI photo description: 2 people on sidewalk.', `count preserved: ${b1.descriptions?.[0]?.text}`],
-      [b2.descriptions?.length === 2, `partial numbered kept 2: ${b2.descriptions?.length}`],
+      [b2.descriptions?.length === 2, `compact partial numbered kept 2: ${b2.descriptions?.length}`],
       [b2.descriptions?.[0]?.focus === 'Surroundings & dangers' && b2.descriptions?.[1]?.focus === 'Summary', `focus slots preserved: ${b2.descriptions?.map((d) => d.focus).join(', ')}`],
+      [b3.descriptions?.map((d) => d.focus).join(',') === 'Person & injuries,Surroundings & dangers,Summary', `repeated 1. labels distinct: ${b3.descriptions?.map((d) => d.focus).join(', ')}`],
     ];
   },
 };
