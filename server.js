@@ -432,7 +432,85 @@ server.on('close', () => {
   clearInterval(heartbeatInterval);
 });
 
-async function createDeepgramConnection({ sessionId, role, callSid }) {
+// Bounded ring buffer for μ-law 8kHz audio (~8KB/s). Holds up to ~5s of
+// frames while Deepgram is connecting initially or reconnecting mid-call.
+const DEEPGRAM_BUFFER_MAX_BYTES = 5 * 8000;
+const DEEPGRAM_RECONNECT_STEPS = [1, 2, 5, 10, 15, 30];
+
+function getDeepgramReconnectDelayMs(attempt) {
+  // DEEPGRAM_RECONNECT_BASE_MS overrides the 1s base unit (test harness only).
+  const baseOverride = Number(process.env.DEEPGRAM_RECONNECT_BASE_MS);
+  const baseMs = Number.isFinite(baseOverride) && baseOverride > 0 ? baseOverride : 1000;
+  const step = DEEPGRAM_RECONNECT_STEPS[Math.min(attempt, DEEPGRAM_RECONNECT_STEPS.length - 1)];
+  return step * baseMs;
+}
+
+function createAudioRingBuffer(maxBytes = DEEPGRAM_BUFFER_MAX_BYTES) {
+  let frames = [];
+  let totalBytes = 0;
+
+  return {
+    push(chunk) {
+      if (!chunk || chunk.length === 0) return;
+      if (chunk.length >= maxBytes) {
+        frames = [chunk.subarray(chunk.length - maxBytes)];
+        totalBytes = maxBytes;
+        return;
+      }
+      frames.push(chunk);
+      totalBytes += chunk.length;
+      while (totalBytes > maxBytes && frames.length > 0) {
+        const dropped = frames.shift();
+        totalBytes -= dropped.length;
+      }
+    },
+    drain() {
+      const out = frames;
+      frames = [];
+      totalBytes = 0;
+      return out;
+    },
+    clear() {
+      frames = [];
+      totalBytes = 0;
+    },
+    bytes() {
+      return totalBytes;
+    },
+  };
+}
+
+const DEEPGRAM_CLOSE_GRACE_MS = 2000;
+
+function closeDeepgram(dg, { graceful = false } = {}) {
+  if (!dg) return;
+  if (graceful && typeof dg.sendCloseStream === 'function') {
+    try {
+      dg.sendCloseStream({ type: 'CloseStream' });
+      // Allow Deepgram to flush final transcripts and close on its own; force-close if it stalls.
+      const forceTimer = setTimeout(() => {
+        try {
+          if (typeof dg.close === 'function') {
+            dg.close();
+          } else if (typeof dg.finish === 'function') {
+            dg.finish();
+          }
+        } catch {}
+      }, DEEPGRAM_CLOSE_GRACE_MS);
+      forceTimer.unref();
+      return;
+    } catch {}
+  }
+  try {
+    if (typeof dg.close === 'function') {
+      dg.close();
+    } else if (typeof dg.finish === 'function') {
+      dg.finish();
+    }
+  } catch {}
+}
+
+async function createDeepgramConnection({ sessionId, role, callSid, onDisconnect }) {
   const dg = await deepgram.listen.v1.createConnection({
     model: 'nova-2-phonecall',
     language: 'en-US',
@@ -443,7 +521,32 @@ async function createDeepgramConnection({ sessionId, role, callSid }) {
     interim_results: true,
     endpointing: 1500,
     utterances: true,
+    reconnectAttempts: 0,
   });
+
+  // Work around @deepgram/sdk ReconnectingWebSocket._disconnect removing all
+  // listeners before calling ws.close() on a CONNECTING socket, which emits an
+  // unhandled 'error' event in `ws` and crashes Node on handshake timeout.
+  if (dg?.socket && typeof dg.socket._disconnect === 'function') {
+    const origDisconnect = dg.socket._disconnect.bind(dg.socket);
+    dg.socket._disconnect = (...args) => {
+      const rawWs = dg.socket._ws;
+      if (rawWs && typeof rawWs.on === 'function') {
+        rawWs.on('error', () => {});
+      }
+      return origDisconnect(...args);
+    };
+  }
+
+  let opened = false;
+  let disconnected = false;
+  let rejectPendingOpen = null;
+
+  const notifyDisconnect = () => {
+    if (disconnected) return;
+    disconnected = true;
+    if (typeof onDisconnect === 'function') onDisconnect(dg);
+  };
 
   dg.on('message', (data) => {
     try {
@@ -471,14 +574,29 @@ async function createDeepgramConnection({ sessionId, role, callSid }) {
 
   dg.on('error', (err) => {
     console.error(`Deepgram error [${sessionId}/${role}/${callSid}]`, err);
+    if (opened) {
+      notifyDisconnect();
+    } else if (rejectPendingOpen) {
+      rejectPendingOpen(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 
   dg.on('close', () => {
     console.log(`Deepgram closed [${sessionId}/${role}/${callSid}]`);
+    if (opened) {
+      notifyDisconnect();
+    } else if (rejectPendingOpen) {
+      rejectPendingOpen(new Error('Deepgram closed before open'));
+    }
   });
 
   dg.connect();
-  await dg.waitForOpen();
+  await new Promise((resolve, reject) => {
+    rejectPendingOpen = reject;
+    dg.waitForOpen().then(resolve, reject);
+  });
+  rejectPendingOpen = null;
+  opened = true;
   return dg;
 }
 
@@ -513,6 +631,9 @@ function sweepIdleSessions(now = Date.now()) {
       (session.appWs && session.appWs.readyState === WebSocket.OPEN) ||
       Object.keys(session.streams || {}).length > 0;
     if (idleMs > SESSION_MAX_IDLE_MS || (!hasOpenSockets && idleMs > SESSION_IDLE_MS)) {
+      for (const stream of Object.values(session.streams || {})) {
+        try { stream.teardown?.(); } catch {}
+      }
       delete sessions[sessionId];
       console.log(`Swept idle session ${sessionId}`);
     }
@@ -581,6 +702,9 @@ wss.on('connection', (ws, req) => {
           calleeJoined: session.calleeJoined,
         });
         sendRegistered();
+        if (Object.values(session.streams || {}).some((s) => s.captionsPaused)) {
+          notifyApp(session, { type: 'captions-status', status: 'paused' });
+        }
 
         // The join webhook may be late or lost; confirm with Twilio and, if
         // the dispatcher is there, tell this socket (if it's still the app's).
@@ -620,8 +744,14 @@ wss.on('connection', (ws, req) => {
     let sessionId = null;
     let role = null;
     let deepgramLive = null;
-    let deepgramStarted = false;
+    let deepgramReady = false;
+    let connecting = false;
     let started = false;
+    let streamClosed = false;
+    let reconnectTimer = null;
+    let reconnectAttempt = 0;
+    let captionsPaused = false;
+    const audioBuffer = createAudioRingBuffer();
 
     openMediaStreams++;
     // A stream that never sends a valid start is not Twilio's: drop it.
@@ -630,18 +760,133 @@ wss.on('connection', (ws, req) => {
     }, MEDIA_STREAM_START_TIMEOUT_MS);
     startTimer.unref();
 
-    async function startDeepgram() {
-      if (deepgramStarted) return;
+    function isStreamActive() {
+      if (streamClosed || ws.readyState !== WebSocket.OPEN) return false;
+      if (!sessionId || !callSid) return false;
+      const session = sessions[sessionId];
+      if (!session || session.conferenceEnded) return false;
+      return session.streams?.[callSid]?.ws === ws;
+    }
+
+    function setCaptionsPaused(paused) {
+      if (captionsPaused === paused) return;
+      captionsPaused = paused;
+      const session = sessionId ? sessions[sessionId] : null;
+      const streamEntry = session?.streams?.[callSid];
+      if (streamEntry) streamEntry.captionsPaused = paused;
+      if (session) {
+        notifyApp(session, { type: 'captions-status', status: paused ? 'paused' : 'active' });
+      }
+    }
+
+    function teardownStream() {
+      if (streamClosed) return;
+      streamClosed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      audioBuffer.clear();
+      const dg = deepgramLive;
+      const wasReady = deepgramReady;
+      deepgramLive = null;
+      deepgramReady = false;
+      closeDeepgram(dg, { graceful: wasReady });
+      if (sessionId && callSid && sessions[sessionId]?.streams?.[callSid]?.ws === ws) {
+        delete sessions[sessionId].streams[callSid];
+        cleanupSessionIfEmpty(sessionId);
+      }
+    }
+
+    function scheduleReconnect() {
+      if (reconnectTimer || connecting || !isStreamActive()) return;
+      const delayMs = getDeepgramReconnectDelayMs(reconnectAttempt);
+      reconnectAttempt++;
+      console.log(`Scheduling Deepgram reconnect [${sessionId}/${role}/${callSid}] in ${delayMs}ms (attempt ${reconnectAttempt})`);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!isStreamActive()) {
+          audioBuffer.clear();
+          return;
+        }
+        void connectDeepgram();
+      }, delayMs);
+      reconnectTimer.unref();
+    }
+
+    function handleDeepgramDisconnect(dg) {
+      if (!dg || dg !== deepgramLive) return;
+      deepgramLive = null;
+      deepgramReady = false;
+      const streamEntry = sessionId && callSid ? sessions[sessionId]?.streams?.[callSid] : null;
+      if (streamEntry) streamEntry.deepgramLive = null;
+      closeDeepgram(dg);
+
+      if (!isStreamActive()) {
+        audioBuffer.clear();
+        return;
+      }
+      setCaptionsPaused(true);
+      scheduleReconnect();
+    }
+
+    async function connectDeepgram() {
+      if (connecting || !isStreamActive()) return;
       if (!sessionId || !role || !callSid) return;
 
       // Safety guard: only transcribe the remote callee leg
       if (role !== 'callee') return;
 
-      deepgramStarted = true;
-      deepgramLive = await createDeepgramConnection({ sessionId, role, callSid });
+      connecting = true;
+      let dg = null;
+      try {
+        dg = await createDeepgramConnection({
+          sessionId,
+          role,
+          callSid,
+          onDisconnect: (closedDg) => handleDeepgramDisconnect(closedDg),
+        });
+      } catch (err) {
+        connecting = false;
+        console.error(`Deepgram connect error [${sessionId}/${role}/${callSid}]:`, err?.message || err);
+        if (!isStreamActive()) {
+          audioBuffer.clear();
+          return;
+        }
+        setCaptionsPaused(true);
+        scheduleReconnect();
+        return;
+      }
+
+      connecting = false;
+      if (!isStreamActive()) {
+        closeDeepgram(dg);
+        audioBuffer.clear();
+        return;
+      }
+
+      deepgramLive = dg;
+      deepgramReady = true;
+      reconnectAttempt = 0;
+      const streamEntry = sessions[sessionId]?.streams?.[callSid];
+      if (streamEntry) streamEntry.deepgramLive = dg;
+
+      const buffered = audioBuffer.drain();
+      for (let i = 0; i < buffered.length; i++) {
+        try {
+          dg.sendMedia(buffered[i]);
+        } catch (err) {
+          console.error('Deepgram flush sendMedia error:', err.message);
+          for (let j = i; j < buffered.length; j++) audioBuffer.push(buffered[j]);
+          handleDeepgramDisconnect(dg);
+          return;
+        }
+      }
+
+      setCaptionsPaused(false);
     }
 
-    ws.on('message', async (raw) => {
+    ws.on('message', (raw) => {
       let msg;
       try {
         msg = JSON.parse(raw.toString());
@@ -682,9 +927,16 @@ wss.on('connection', (ws, req) => {
 
             const session = candidate;
             session.lastActivityAt = Date.now();
-            session.streams[callSid] = { ws, streamSid, role, deepgramLive: null };
+            session.streams[callSid] = {
+              ws,
+              streamSid,
+              role,
+              deepgramLive: null,
+              captionsPaused: false,
+              teardown: teardownStream,
+            };
             session.calleeCallSid = callSid;
-          
+
             notifyApp(session, {
               type: 'server',
               event: 'stream-started',
@@ -693,36 +945,34 @@ wss.on('connection', (ws, req) => {
               callSid,
               streamSid,
             });
-          
-            try {
-              await startDeepgram();
-              session.streams[callSid].deepgramLive = deepgramLive;
-            } catch (err) {
-              console.error('Deepgram startup error:', err.message);
-            }
+
+            void connectDeepgram();
             break;
           }
 
         case 'media': {
           // Only media from the callee leg should ever be transcribed
-          if (role !== 'callee') return;
-          if (!deepgramLive || typeof deepgramLive.sendMedia !== 'function') return;
+          if (role !== 'callee' || streamClosed) return;
+          const payload = msg.media?.payload;
+          if (!payload) return;
 
-          try {
-            const buffer = Buffer.from(msg.media.payload, 'base64');
-            deepgramLive.sendMedia(buffer);
-          } catch (err) {
-            console.error('Deepgram sendMedia error:', err.message);
+          const buffer = Buffer.from(payload, 'base64');
+          if (deepgramReady && deepgramLive && typeof deepgramLive.sendMedia === 'function') {
+            try {
+              deepgramLive.sendMedia(buffer);
+            } catch (err) {
+              console.error('Deepgram sendMedia error:', err.message);
+              audioBuffer.push(buffer);
+              handleDeepgramDisconnect(deepgramLive);
+            }
+          } else {
+            audioBuffer.push(buffer);
           }
           break;
         }
 
         case 'stop': {
-          try { deepgramLive?.finish(); } catch {}
-          if (sessionId && callSid && sessions[sessionId]?.streams?.[callSid]) {
-            delete sessions[sessionId].streams[callSid];
-            cleanupSessionIfEmpty(sessionId);
-          }
+          teardownStream();
           break;
         }
 
@@ -734,16 +984,12 @@ wss.on('connection', (ws, req) => {
     ws.on('close', () => {
       openMediaStreams--;
       clearTimeout(startTimer);
-      try { deepgramLive?.finish(); } catch {}
-      if (sessionId && callSid && sessions[sessionId]?.streams?.[callSid]) {
-        delete sessions[sessionId].streams[callSid];
-        cleanupSessionIfEmpty(sessionId);
-      }
+      teardownStream();
     });
 
     ws.on('error', (err) => {
       console.error('Twilio media WS error:', err.message);
-      try { deepgramLive?.finish(); } catch {}
+      teardownStream();
     });
 
     return;

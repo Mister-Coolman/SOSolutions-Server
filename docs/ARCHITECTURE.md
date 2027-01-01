@@ -57,6 +57,7 @@ iOS app ──POST /end-call──────────► server ──goodb
 WebSocket messages to the app (`type`):
 
 - `transcription` (`transcript`, `isFinal`, `confidence`, `role`, `callSid`)
+- `captions-status` (`status`: `paused`, `active`) — sent when Deepgram disconnects/fails mid-call (and on `register` if currently paused) and when it reconnects. Audio arriving before initial open or during a disconnect is held in a bounded 5 s μ-law ring buffer (40 KB) and flushed once Deepgram opens
 - `speaking` (`state`: `start`, `stop`, `error`). `start` carries the `text` now playing; an
   item finished without error when the next `start` or a `stop` arrives. `error` carries
   `target` and `text`, plus `error` (a `/speak` failure, also reported by its HTTP status) or

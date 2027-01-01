@@ -11,6 +11,11 @@
 //   { createDelayMs: n }          -> delay calls.create (a slow dial to the dispatcher)
 //   { failTts: n }                -> fail the next n ElevenLabs requests (HTTP 500)
 //   { fallbackMs: n }             -> fallback timer of n ms for items started from now on (0 = default)
+//   { dgOpenDelayMs: n }          -> delay Deepgram waitForOpen() by n ms
+//   { dgFailConnect: n }          -> fail the next n Deepgram connect attempts
+//   { dgDrop: true }              -> forcefully drop the current open Deepgram connection
+//   { dgTranscript: 'text' }      -> emit a final Deepgram Results transcript on the active connection
+//   { dgReconnectBaseMs: n }      -> sets DEEPGRAM_RECONNECT_BASE_MS (0 = default 1000ms)
 const Module = require('module');
 const http = require('http');
 
@@ -31,10 +36,124 @@ let participantStatus = 'connected';
 let failAnnounce = 0;
 let createDelayMs = 0;
 let failTts = 0;
+let dgOpenDelayMs = 0;
+let dgFailConnect = 0;
+let dgNextId = 1;
+let activeDg = null;
+
+function createFakeDeepgramSocket() {
+  const id = dgNextId++;
+  const handlers = {};
+  let open = false;
+  let closed = false;
+  let openTimer = null;
+  let resolveOpen = null;
+  let rejectOpen = null;
+  const openPromise = new Promise((resolve, reject) => {
+    resolveOpen = resolve;
+    rejectOpen = reject;
+  });
+  // Prevent unhandled rejection if caller checks via error handler instead of waitForOpen.
+  openPromise.catch(() => {});
+
+  const sock = {
+    id,
+    on(event, fn) {
+      handlers[event] = fn;
+    },
+    connect() {
+      events.push(['dg.connect', id]);
+      const finish = () => {
+        openTimer = null;
+        if (closed) return;
+        if (dgFailConnect > 0) {
+          dgFailConnect--;
+          closed = true;
+          const err = new Error('stub deepgram connect failure');
+          events.push(['dg.connect.failed', id]);
+          if (handlers.error) handlers.error(err);
+          rejectOpen(err);
+          return;
+        }
+        open = true;
+        activeDg = sock;
+        events.push(['dg.open', id]);
+        if (handlers.open) handlers.open();
+        resolveOpen(sock);
+      };
+      if (dgOpenDelayMs > 0) {
+        openTimer = setTimeout(finish, dgOpenDelayMs);
+      } else {
+        openTimer = setImmediate(finish);
+      }
+      return sock;
+    },
+    waitForOpen() {
+      return openPromise;
+    },
+    sendMedia(buf) {
+      if (!open || closed) throw new Error('Socket is not open.');
+      const preview = buf.length <= 64 ? buf.toString('utf8') : buf.subarray(0, 16).toString('utf8');
+      events.push(['dg.media', id, buf.length, preview]);
+    },
+    sendCloseStream() {
+      if (open && !closed) events.push(['dg.closeStream', id]);
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      open = false;
+      if (openTimer) {
+        clearTimeout(openTimer);
+        clearImmediate(openTimer);
+        openTimer = null;
+      }
+      if (activeDg === sock) activeDg = null;
+      events.push(['dg.close', id]);
+      if (handlers.close) handlers.close({ code: 1000 });
+    },
+    finish() {
+      sock.close();
+    },
+    _drop() {
+      if (closed) return;
+      closed = true;
+      open = false;
+      if (activeDg === sock) activeDg = null;
+      events.push(['dg.dropped', id]);
+      if (handlers.error) handlers.error(new Error('stub deepgram drop'));
+      if (handlers.close) handlers.close({ code: 1006 });
+    },
+    _emitTranscript(transcript) {
+      if (!open || closed || !handlers.message) return;
+      handlers.message({
+        type: 'Results',
+        is_final: true,
+        channel: { alternatives: [{ transcript, confidence: 0.99 }] },
+      });
+    },
+  };
+  return sock;
+}
 
 const originalLoad = Module._load;
 Module._load = function (request) {
   const mod = originalLoad.apply(this, arguments);
+  if (request === '@deepgram/sdk') {
+    class FakeDeepgramClient {
+      constructor() {
+        this.listen = {
+          v1: {
+            createConnection: async (opts) => {
+              events.push(['dg.create', opts && opts.reconnectAttempts]);
+              return createFakeDeepgramSocket();
+            },
+          },
+        };
+      }
+    }
+    return Object.assign({}, mod, { DeepgramClient: FakeDeepgramClient });
+  }
   if (request !== 'twilio') return mod;
 
   const fakeTwilio = function () {
@@ -111,5 +230,12 @@ process.on('message', (msg) => {
     if (typeof msg.failTts === 'number') failTts = msg.failTts;
     // Shortens drainTtsQueue's fallback timer for items started from now on (0 = default).
     if (typeof msg.fallbackMs === 'number') process.env.TTS_FALLBACK_MS = msg.fallbackMs ? String(msg.fallbackMs) : '';
+    if (typeof msg.dgOpenDelayMs === 'number') dgOpenDelayMs = msg.dgOpenDelayMs;
+    if (typeof msg.dgFailConnect === 'number') dgFailConnect = msg.dgFailConnect;
+    if (msg.dgDrop && activeDg) activeDg._drop();
+    if (typeof msg.dgTranscript === 'string' && activeDg) activeDg._emitTranscript(msg.dgTranscript);
+    if (typeof msg.dgReconnectBaseMs === 'number') {
+      process.env.DEEPGRAM_RECONNECT_BASE_MS = msg.dgReconnectBaseMs ? String(msg.dgReconnectBaseMs) : '';
+    }
   }
 });
