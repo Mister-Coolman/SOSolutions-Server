@@ -36,7 +36,7 @@ approximate start lines in brackets. The first rows are unmarked code above the 
 | Status callbacks (≈1021) | `POST /conference-events`, `POST /call-status` | Twilio events → session state + app notifications |
 | Conference participant controls (≈1162) | `POST /mute` | |
 | ElevenLabs TTS via conference announcement (≈1193) | `POST /speak`, `POST /end-call`, `GET /tts/:file`, `GET /tts-twiml/:file` | Replies and the goodbye |
-| Fireworks passthrough (≈1346) | `POST /fireworks/chat`, `stripReasoningFromResponse` | Photo descriptions for the app (model chosen by the app) |
+| Fireworks photo descriptions (≈1685) | `POST /fireworks/chat`, `extractImageFromRequest`, `buildFireworksPhotoRequest`, `parsePhotoDescriptions`, `stripReasoningFromResponse` | Server-owned model, prompt (3 focused <20-word descriptions), and `"AI photo description:"` disclaimer; accepts `{ image }` and temporarily extracts only the image from legacy `{ messages }` |
 | Health/debug (≈1419) | `GET /health`, `GET /sessions/:sessionId` | |
 | Startup (≈1450) | `server.listen(PORT)` | |
 

@@ -35,6 +35,31 @@ let failTts = 0;
 const originalLoad = Module._load;
 Module._load = function (request) {
   const mod = originalLoad.apply(this, arguments);
+  if (request === 'axios') {
+    const stubPost = async (url, data, config) => {
+      if (String(url).includes('api.fireworks.ai')) {
+        events.push(['fireworks', data]);
+        return {
+          data: {
+            choices: [
+              {
+                message: {
+                  content: [
+                    '1. One person seated on floor with visible bleeding on left forearm.',
+                    '2. Broken glass scattered on kitchen floor near an overturned chair.',
+                    '3. Injured person on kitchen floor surrounded by broken glass.',
+                  ].join('\n'),
+                  reasoning_content: 'internal trace that must be stripped',
+                },
+              },
+            ],
+          },
+        };
+      }
+      return mod.post(url, data, config);
+    };
+    return Object.assign(function (...args) { return mod.apply(this, args); }, mod, { post: stubPost });
+  }
   if (request !== 'twilio') return mod;
 
   const fakeTwilio = function () {
